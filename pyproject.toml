@@ -46,8 +46,6 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-demo = ["datasets", "ipykernel", "ipython", "nbformat"]
-experiments = ["filelock", "pyphen", "scikit-learn"]
 test = ["pytest"]
 
 [project.urls]

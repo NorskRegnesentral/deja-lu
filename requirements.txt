@@ -9,27 +9,10 @@ tqdm
 zstandard
 
 # Everything below is optional and mirrors the extras in pyproject.toml.
-# From a source checkout, install them with e.g. `pip install -e ".[test,experiments]"`.
+# From a source checkout, install them with e.g. `pip install -e ".[test]"`.
 #
 # Tests (extra: test):
 #   pytest
 #
-# experiments/benchmark.py and experiments/eval.py (extra: experiments):
-#   filelock
-#   pyphen
-#   scikit-learn
-#
-# demo.ipynb and the alignment visualisation in findmytext/oracle.py (extra: demo):
-#   datasets
-#   ipykernel
+# Alignment visualisation in findmytext/oracle.py (not an extra; install manually):
 #   ipython
-#   nbformat
-#
-# experiments/baselines.py (dense-retrieval baseline; pulls in torch and transformers):
-#   datasets
-#   faiss-cpu
-#   huggingface_hub
-#   sentence-transformers
-#
-# LLM paraphrasing in experiments/benchmark.py (heavy, GPU):
-#   vllm
