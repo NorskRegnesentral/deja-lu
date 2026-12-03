@@ -55,4 +55,4 @@ Issues = "https://github.com/NorskRegnesentral/FindMyText/issues"
 
 [tool.setuptools.packages.find]
 where = ["."]
-include = ["findmytext*"]
+include = ["findmytext*", "deja_lu*"]
