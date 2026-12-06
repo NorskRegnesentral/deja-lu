@@ -109,21 +109,20 @@ class Winnower:
 
     def get_winnowed_fingerprints_batch(
         self, batch: Dict[str, str]
-    ) -> Dict[str, List[Tuple[int, int]]]:
+    ) -> Dict[str, Tuple[np.ndarray, np.ndarray]]:
         """Compute winnowed fingerprints for a batch of {doc_id: text} documents.
 
         Arguments:
             batch: A dictionary mapping doc IDs to their corresponding text strings.
 
         Returns:
-            A dictionary mapping doc IDs to lists of (fingerprint, position) tuples for each document in the batch.
+            A dictionary mapping doc IDs to the ``(fingerprints, positions)`` array pair
+            of :meth:`get_winnowed_fingerprints`.  The arrays are kept as such: they
+            are pickled across processes and appended to the index buffer far more
+            cheaply than a list of tuples.
 
         """
-        results = {}
-        for doc_id, text in batch.items():
-            fps, positions = self.get_winnowed_fingerprints(text)
-            results[doc_id] = list(zip(fps.tolist(), positions.tolist()))
-        return results
+        return {doc_id: self.get_winnowed_fingerprints(text) for doc_id, text in batch.items()}
 
     def tokenize(self, document: str) -> List[str]:
         """Split the document into tokens.
