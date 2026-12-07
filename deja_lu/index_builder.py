@@ -1,41 +1,49 @@
-"""Building and merging double fingerprint indexes (see indexes.py for the format).
+"""Building forward fingerprint indexes (see indexes.py for what an index holds).
 
-Indexing pipeline
------------------
-build_index() turns one corpus file into one index in a single call, and
-merge_indexes() combines several indexes into one.  Under the hood this is a
-two-step process, which can also be driven separately (e.g. one job per corpus
-file on a cluster, then one merge):
+Three steps turn corpus files into the final index the clustering reads; each can
+be driven separately, e.g. one job per corpus file on a cluster and one merge:
 
-Step 1 — Build intermediate shards  (Indexer.index_file)
-    Each document is tokenised and run through the winnowing algorithm to produce
-    (fingerprint, position) pairs.  The pairs are accumulated in a ShardBuffer in
-    the main process and periodically flushed as a shard directory in the final
-    on-disk format, so every shard is itself a valid DiskBasedDoubleIndex.  Doc
-    ids within a shard are a seeded random permutation of the insertion order.
-    Parallel extraction keeps a bounded number of batches in flight.
+1. **Shards** (``Indexer.index_file``).  The documents of a corpus file are
+   tokenised and winnowed; their (fingerprint, position) pairs accumulate in a
+   ``ShardBuffer`` and are written as a shard whenever the memory budget is
+   reached.  A shard is a complete partial index: sorting its entries by
+   fingerprint gives the vocabulary, and since the entries of a fingerprint come
+   out in doc id order, its document frequency and posting head as well.  Doc ids
+   are the ranks of the document names in hash order (``indexes.doc_name_order``):
+   pseudo-random, and a function of the names alone.
 
-Step 2 — Merge into a single index  (Merger.merge)
-    Merged doc ids interleave the inputs proportionally (_interleave), so that they
-    stay pseudo-random while any merged doc id range remains a contiguous local
-    range of every input.  Likewise, the 64-bit fingerprint space is split into
-    ranges holding about the same number of inverse entries, each a contiguous
-    slice of every input since the inverse index is ordered by fingerprint.  The
-    merge then takes three parallel passes over preallocated output files:
+2. **Merge** (``Merger.merge``).  Several partial indexes become one.  Merged doc
+   ids are again the ranks of all the names in hash order, which keeps every
+   input's local order (the local id -> merged id table of an input is increasing)
+   and makes any merged doc id range a contiguous local range of every input.
+   Document frequencies add up across inputs (their documents are disjoint), and
+   since the local order is preserved, the merged head of a fingerprint is among
+   the mapped heads of the inputs: the merge never recomputes them from the
+   entries.  The 64-bit hash space is cut into ranges holding about equal numbers
+   of fingerprints, and the merge takes three parallel passes over preallocated
+   output files: count the distinct fingerprints and head entries of every range
+   (which fixes where each range starts in the output); write each range's
+   fingerprints, df and heads, plus a translation table from every input's ids to
+   the merged ones; write each merged doc id range's forward entries, ids
+   translated.
 
-    1. count the distinct fingerprints of every range, which fixes the id of the
-       first fingerprint of each range in the merged vocabulary;
-    2. per fingerprint range: gather the slices, sort, and write in place the
-       merged fingerprints, inverse lists, and a translation table from each
-       input's fingerprint ids to the merged ones;
-    3. per doc id range: gather each input's documents, translate the fingerprint
-       ids, and write the forward entries and bounds in place.
+3. **Finalisation** (``Finaliser.finalise``).  One partial index becomes the final
+   one: the fingerprints found in a single document are dropped and the rest keep
+   their order, so a new id is a rank among the shared fingerprints.  The id range
+   is cut into chunks; a first pass counts the shared fingerprints of every chunk
+   (which fixes where each chunk starts in the output), a second pass writes each
+   chunk's shared fingerprints, df and heads at their new ids and a translation
+   table; the forward entries are then translated and filtered by doc id range
+   into part files, and the parts copied into place once every range's size is
+   known.  The hash table (``fingerprints.npy``, ``fingerprint_blocks.npy``) is only
+   needed to look hashes up, which the clustering never does; ``fingerprint_hashes=False``
+   leaves it out of the final index.
 
-    Every entry is read and written once; the translation tables are deleted at the end.
+``build_index`` and ``merge_indexes`` chain the steps.  A final index cannot be
+merged (the singletons it dropped may be shared with other documents).
 """
 
 import argparse
-import json
 import multiprocessing as mp
 import os
 import shutil
@@ -50,7 +58,10 @@ import numpy as np
 import psutil
 
 from . import indexes, utils, winnower
-from .indexes import DiskBasedDoubleIndex
+from .indexes import MAX_POSITION, NO_FP, ForwardIndex
+
+DEFAULT_K = 8  # default head length
+PARTIAL_SUBDIR = "partial"  # where build_index / merge_indexes keep the partial index they finalise
 
 
 def build_index(
@@ -64,14 +75,17 @@ def build_index(
     delete_existing: bool = False,
     min_length: Optional[int] = None,
     max_length: Optional[int] = None,
-    seed: int = 0,
-) -> DiskBasedDoubleIndex:
-    """Index one corpus file into a single double index and open it.
+    partial: bool = False,
+    heads: int = DEFAULT_K,
+    fingerprint_hashes: bool = True,
+) -> ForwardIndex:
+    """Index one corpus file into a single index directory and open it.
 
-    This runs both steps of the pipeline: the shards are written to index_dir/shards,
-    merged into index_dir and deleted.  index_dir is complete once it holds a
-    meta.json; if a build is interrupted during the merge, the shards are left in
-    place and ``merge_indexes(index_dir + "/shards", index_dir)`` resumes it.
+    The shards go to ``index_dir/shards`` and are merged into ``index_dir`` (a
+    partial index) or, by default, into ``index_dir/partial``, which is then
+    finalised into ``index_dir``; the intermediate directories are deleted.
+    ``index_dir`` is complete once it holds a meta.json; a build interrupted later
+    than the shards is resumed with ``merge_indexes(index_dir + "/shards", index_dir)``.
 
     Args:
         corpus_file: Path to the corpus (.jsonl, .jsonl.gz or .jsonl.zst); one JSON
@@ -79,9 +93,8 @@ def build_index(
         index_dir: Directory of the resulting index.
         length: k-gram length for fingerprinting (default 4).
         window_size: Winnowing window size (default 6).
-        n_workers: Number of processes, for fingerprinting and for merging
-            (default: the CPUs available to this process).
-        max_memory_gb: Memory budget, for the shard buffer and the merge workers
+        n_workers: Number of processes (default: the CPUs available to this process).
+        max_memory_gb: Memory budget, for the shard buffer and the workers
             (default: 80% of the memory currently available; set it explicitly
             inside a SLURM job or a container, whose limits are not detected).
         stop_after: If set, index only the first stop_after documents.
@@ -89,7 +102,15 @@ def build_index(
             directory already holding an index raises an error.
         min_length: If set, only index documents with at least this many characters.
         max_length: If set, only index documents with at most this many characters.
-        seed: Seed of the pseudo-random assignment of doc ids (default 0).
+        partial: If True, stop at the partial index (every fingerprint, ids in hash
+            order; mergeable), e.g. for one file of a corpus split over several;
+            otherwise produce the final index the clustering reads.
+        heads: Head length K: the number of smallest doc ids kept per fingerprint
+            (default 8).
+        fingerprint_hashes: If False, the final index is written without its
+            fingerprint hash table (``fingerprints.npy``, ``fingerprint_blocks.npy``),
+            which only the lookup of hashes needs, e.g. to query the index with text
+            it has not indexed; the clustering does not.  Ignored for a partial index.
     """
     if os.path.exists(index_dir):
         if delete_existing:
@@ -98,17 +119,17 @@ def build_index(
             raise ValueError(f"{index_dir} already holds an index; pass delete_existing=True to rebuild it")
     shards_dir = os.path.join(index_dir, "shards")
 
-    indexer = Indexer(length, window_size, n_workers, max_memory_gb, seed)
+    indexer = Indexer(length, window_size, n_workers, max_memory_gb, heads)
     shards = indexer.index_file(corpus_file, shards_dir, stop_after, min_length=min_length, max_length=max_length)
     if not shards:
         raise ValueError(f"No documents to index in {corpus_file}")
-    if len(shards) == 1:  # a single shard already is the final index
+    if partial and len(shards) == 1:  # a single shard already is the partial index
         for name in os.listdir(shards[0]):
             os.replace(os.path.join(shards[0], name), os.path.join(index_dir, name))
     else:
-        Merger(n_workers, max_memory_gb).merge(shards, index_dir)
+        _merge_and_finalise(shards, index_dir, n_workers, max_memory_gb, partial, fingerprint_hashes)
     shutil.rmtree(shards_dir)
-    return DiskBasedDoubleIndex(index_dir)
+    return ForwardIndex(index_dir)
 
 
 def merge_indexes(
@@ -117,25 +138,29 @@ def merge_indexes(
     n_workers: Optional[int] = None,
     max_memory_gb: Optional[float] = None,
     delete_existing: bool = False,
-) -> DiskBasedDoubleIndex:
-    """Merge several indexes into a single double index and open it.
+    partial: bool = False,
+    fingerprint_hashes: bool = True,
+) -> ForwardIndex:
+    """Merge several partial indexes into one index and open it.
 
     Args:
-        sources: Either a list of index directories (shards written by
-            Indexer.index_file, outputs of build_index or of a previous merge), or a
-            single directory whose subdirectories holding a meta.json are merged, in
-            sorted name order.
+        sources: Either a list of index directories (shards, partial outputs of
+            build_index or of a previous merge), or a single directory whose
+            subdirectories holding a meta.json are merged, in sorted name order.
         output_dir: Directory of the merged index.
-        n_workers: Number of processes merging in parallel (default: the CPUs
-            available to this process).
+        n_workers: Number of processes (default: the CPUs available to this process).
         max_memory_gb: Memory budget shared by the workers (default: 80% of the
             memory currently available; set it explicitly inside a SLURM job or a
             container, whose limits are not detected).
         delete_existing: If True, an existing output_dir is deleted first; otherwise a
             directory already holding an index raises an error.
+        partial: If True, the result is the merged partial index; otherwise it is
+            merged into ``output_dir/partial`` and finalised into ``output_dir``
+            (see ``build_index``).
+        fingerprint_hashes: As for ``build_index``; ignored when ``partial``.
 
     Document ids are assumed to be unique across the inputs: no deduplication is
-    performed.
+    performed.  The head length is that of the inputs, which must agree.
     """
     if isinstance(sources, (str, os.PathLike)):
         index_dirs = _find_indexes(os.fspath(sources))
@@ -150,8 +175,46 @@ def merge_indexes(
             shutil.rmtree(output_dir)
         elif os.path.isfile(os.path.join(output_dir, indexes.META_FILE)):
             raise ValueError(f"{output_dir} already holds an index; pass delete_existing=True to replace it")
-    Merger(n_workers, max_memory_gb).merge(index_dirs, output_dir)
-    return DiskBasedDoubleIndex(output_dir)
+    _merge_and_finalise(index_dirs, output_dir, n_workers, max_memory_gb, partial, fingerprint_hashes)
+    return ForwardIndex(output_dir)
+
+
+def finalise_index(
+    partial_dir: Union[str, os.PathLike],
+    output_dir: Union[str, os.PathLike],
+    n_workers: Optional[int] = None,
+    max_memory_gb: Optional[float] = None,
+    delete_existing: bool = False,
+    fingerprint_hashes: bool = True,
+) -> ForwardIndex:
+    """Turn a partial index into the final index the clustering reads, and open it
+    (see the module docstring, step 3).  Arguments as for ``merge_indexes``."""
+    partial_dir, output_dir = os.fspath(partial_dir), os.fspath(output_dir)
+    if os.path.exists(output_dir):
+        if delete_existing:
+            shutil.rmtree(output_dir)
+        elif os.path.isfile(os.path.join(output_dir, indexes.META_FILE)):
+            raise ValueError(f"{output_dir} already holds an index; pass delete_existing=True to replace it")
+    Finaliser(n_workers, max_memory_gb).finalise(partial_dir, output_dir, fingerprint_hashes)
+    return ForwardIndex(output_dir)
+
+
+def _merge_and_finalise(
+    index_dirs: List[str], output_dir: str, n_workers, max_memory_gb, partial: bool, fingerprint_hashes: bool = True
+) -> None:
+    """Merge ``index_dirs`` into the partial index ``output_dir``, or by default into
+    ``output_dir/partial`` and finalise that into ``output_dir`` (a single input is
+    finalised directly)."""
+    if partial:
+        Merger(n_workers, max_memory_gb).merge(index_dirs, output_dir)
+        return
+    partial_dir = os.path.join(output_dir, PARTIAL_SUBDIR)
+    if len(index_dirs) == 1:
+        Finaliser(n_workers, max_memory_gb).finalise(index_dirs[0], output_dir, fingerprint_hashes)
+    else:
+        Merger(n_workers, max_memory_gb).merge(index_dirs, partial_dir)
+        Finaliser(n_workers, max_memory_gb).finalise(partial_dir, output_dir, fingerprint_hashes)
+        shutil.rmtree(partial_dir)
 
 
 def _find_indexes(parent_dir: str) -> List[str]:
@@ -181,26 +244,23 @@ def _resolve_resources(n_workers: Optional[int], max_memory_gb: Optional[float])
 
 
 #####################################################
-# STEP 1: BUILDING OF INDEX SHARDS FROM CORPUS
+# STEP 1: SHARDS
 #####################################################
 
 
 class Indexer:
-    """Builds index shards from corpus files with fixed fingerprinting settings and
-    resource limits.
+    """Builds index shards from corpus files.
 
     Args:
         length: k-gram length for fingerprinting (default 4).
         window_size: Winnowing window size (default 6).
-        n_workers: Process budget, including the parent that reads and inserts.
-            Values above one use n_workers - 1 fingerprint workers; n_workers=1
-            fingerprints directly in the parent (default: the CPUs available to
+        n_workers: Process budget, including the parent that reads and inserts;
+            ``n_workers - 1`` processes fingerprint (default: the CPUs available to
             this process).
-        max_memory_gb: Memory budget for the shard buffer; a shard is written
+        max_memory_gb: Memory budget of the shard buffer; a shard is written
             whenever the buffer would exceed it (default: 80% of the memory
             currently available).
-        seed: Seed of the pseudo-random assignment of doc ids within each shard
-            (default 0; shard k uses the generator seeded with (seed, k)).
+        heads: Head length K (default 8).
     """
 
     def __init__(
@@ -209,12 +269,14 @@ class Indexer:
         window_size: int = 6,
         n_workers: Optional[int] = None,
         max_memory_gb: Optional[float] = None,
-        seed: int = 0,
+        heads: int = DEFAULT_K,
     ):
+        if heads < 1:
+            raise ValueError("the head length must be at least 1")
         self.n_workers, self.max_memory_gb = _resolve_resources(n_workers, max_memory_gb)
         self.winnower = winnower.Winnower(length=length, window_size=window_size)
         self.max_entries = int(self.max_memory_gb * 2**30 / ShardBuffer.PEAK_BYTES_PER_ENTRY)
-        self.seed = seed
+        self.k = heads
 
     def index_file(
         self,
@@ -224,24 +286,16 @@ class Indexer:
         min_length: Optional[int] = None,
         max_length: Optional[int] = None,
     ) -> List[str]:
-        """Index documents from a corpus file and save index shards to output_dir.
-
-        Reads the corpus, computes winnowed fingerprints for every document, and
-        periodically flushes the accumulated entries as a shard directory
-        (output_dir/shard-NNNNNN).  Each shard is a complete DiskBasedDoubleIndex;
-        shards can then be merged into a single index with Merger.merge().
+        """Index a corpus file into shards ``output_dir/shard-NNNNNN`` and return
+        their paths.
 
         Args:
-            corpus_file: Path to the corpus (.jsonl, .jsonl.gz, or .jsonl.zst).  Each
-                line must be a JSON object with at least an "id" field (unique document
-                identifier) and a "text" field (document content).
-            output_dir: Directory where the shard directories will be created.
-            stop_after: If set, stop after this many documents (useful for testing).
-            min_length: If set, only index documents with at least this many characters.
-            max_length: If set, only index documents with at most this many characters.
-
-        Returns:
-            List of paths to the saved shard directories.
+            corpus_file: Path to the corpus (.jsonl, .jsonl.gz, or .jsonl.zst): one
+                JSON object per line with a unique "id" and a "text".
+            output_dir: Directory where the shard directories are created.
+            stop_after: If set, stop after this many documents.
+            min_length, max_length: If set, only index documents with that many
+                characters at least / at most.
         """
         if not os.path.isfile(corpus_file):
             raise ValueError(f"Provided file {corpus_file} does not exist or is not a file")
@@ -253,23 +307,18 @@ class Indexer:
         elif corpus_file.endswith(".jsonl.zst"):
             stream = utils.stream_json_zst(corpus_file, min_length=min_length, max_length=max_length)
         else:
-            raise ValueError(
-                "Unsupported file format. Please provide a .jsonl, .jsonl.gz, or .jsonl.zst file."
-            )
+            raise ValueError("Unsupported file format. Please provide a .jsonl, .jsonl.gz, or .jsonl.zst file.")
         print("Indexing documents from", corpus_file)
 
         if os.path.exists(output_dir) and not os.path.isdir(output_dir):
             raise ValueError(f"Output path {output_dir} exists and is not a directory")
         os.makedirs(output_dir, exist_ok=True)
         print("Index shards will be saved to", output_dir)
-        print(
-            f"Indexing with {self.n_workers} processes, flushing every "
-            f"{self.max_entries:,} entries...", flush=True,
-        )
+        print(f"Indexing with {self.n_workers} processes, flushing every {self.max_entries:,} entries...", flush=True)
 
         meta = self.winnower.to_metadata()
         shard_dirs: List[str] = []
-        buffer = ShardBuffer(meta, np.random.default_rng([self.seed, 0]))
+        buffer = ShardBuffer(meta, self.k)
 
         def flush():
             path = os.path.join(output_dir, f"shard-{len(shard_dirs):06d}")
@@ -291,22 +340,17 @@ class Indexer:
 
                     if buffer.size >= self.max_entries:
                         flush()
-                        buffer = ShardBuffer(meta, np.random.default_rng([self.seed, len(shard_dirs)]))
+                        buffer = ShardBuffer(meta, self.k)
 
         if buffer.doc_count > 0:
             flush()
 
         return shard_dirs
 
-    def _get_batched_fingerprints(
-        self, stream: Any, stop_after: Optional[int]
-    ) -> Iterator[Dict[str, Tuple[np.ndarray, np.ndarray]]]:
-        """Yield batches of {doc_id: (fingerprints, positions)} from the stream.
-
-        With more than one process, the fingerprinting runs in a pool of worker
-        processes while the parent keeps reading; a bounded number of batches is in
-        flight at any time.
-        """
+    def _get_batched_fingerprints(self, stream: Any, stop_after: Optional[int]) -> Iterator[Dict[str, Tuple[np.ndarray, np.ndarray]]]:
+        """Yield batches of {doc_id: (fingerprints, positions)}, fingerprinted in a
+        pool of processes (a bounded number of batches in flight) while the parent
+        keeps reading."""
         batch_winnower = self.winnower.get_winnowed_fingerprints_batch
         batches = utils.generate_batches(stream, stop_after)
         if self.n_workers == 1:
@@ -335,43 +379,47 @@ class Indexer:
 
 
 class ShardBuffer:
-    """Accumulates (fingerprint, doc_id, position) triples in a flat numpy structured
-    array (16 bytes per entry) and writes them out as an index shard directory.
-
-    Optimised for fast insertion; querying is left to DiskBasedDoubleIndex, which
-    can open the saved shard directly.
-    """
+    """Accumulates (fingerprint, doc, position) triples in a flat array and writes
+    them out as a shard (a partial index)."""
 
     _DTYPE = np.dtype([("fp", np.uint64), ("doc", np.uint32), ("pos", np.uint32)])
     _CHUNK = 10_000_000  # grow in 10 M-entry (~160 MB) steps
-    # Peak heap bytes per buffered entry, reached in save(): 16 B entry + 16 B copy
-    # in doc id order + 8 B sort index + 8 B sorted fingerprints + 4 B sorted docs
-    # + 4 B fingerprint ids + 8 B forward entries + 4 B inverse docs + flags, rounded
-    # up for the doc-id table and the transient copy made when the buffer grows.
+    # Peak heap bytes per buffered entry, reached in save(): the entry, its copy in
+    # doc id order, the sort index, the sorted hashes and doc ids, the fingerprint
+    # ids and the packed entries, plus the transient copy made when the buffer grows.
     PEAK_BYTES_PER_ENTRY = 96
 
-    def __init__(self, meta: Dict[str, Any], rng: Optional[np.random.Generator] = None):
-        """``rng`` draws the pseudo-random doc ids (default: a fresh unseeded generator)."""
+    def __init__(self, meta: Dict[str, Any], k: int = DEFAULT_K):
+        """``k`` is the head length."""
+        if k < 1:
+            raise ValueError("the head length k must be at least 1")
         self.meta = winnower.Winnower.from_metadata(meta).to_metadata()
-        self.rng = rng if rng is not None else np.random.default_rng()
+        self.k = k
         self.doc_id_map: Dict[str, int] = {}
         self.to_external: List[str] = []
         self.entries: np.ndarray = np.empty(self._CHUNK, dtype=self._DTYPE)
         self.size: int = 0  # number of valid entries
 
     def add_fingerprints(self, doc_id: str, fps: np.ndarray, positions: np.ndarray) -> bool:
-        """Append the fingerprints of a document, given as the parallel arrays
-        ``(fps, positions)`` of ``Winnower.get_winnowed_fingerprints``, in position order.
-
-        A document id already in the buffer is skipped (the first occurrence wins),
-        since the forward index needs the entries of a document to be contiguous.
-        Returns whether the document was added.
-        """
+        """Append the fingerprints of a document, as the parallel arrays
+        ``(fps, positions)`` of ``Winnower.get_winnowed_fingerprints``, in position
+        order.  A document id already in the buffer is skipped (returns False); one
+        that cannot be stored (see ``indexes.encode_doc_name``) raises ``ValueError``.
+        Positions beyond ``MAX_POSITION`` are dropped with a warning."""
+        indexes.encode_doc_name(doc_id)
         if doc_id in self.doc_id_map:
             return False
         int_id = len(self.to_external)
         self.doc_id_map[doc_id] = int_id
         self.to_external.append(doc_id)
+
+        if len(positions) and positions[-1] > MAX_POSITION:
+            n_kept = int(np.searchsorted(positions, MAX_POSITION, side="right"))
+            print(
+                f"Warning: document {doc_id!r} has more than {MAX_POSITION + 1:,} tokens; "
+                f"keeping its first {MAX_POSITION + 1:,} ({len(fps) - n_kept:,} fingerprints dropped)", flush=True,
+            )
+            fps, positions = fps[:n_kept], positions[:n_kept]
 
         n = len(fps)
         if self.size + n > len(self.entries):
@@ -380,7 +428,6 @@ class ShardBuffer:
             new_buf[: self.size] = self.entries[: self.size]
             self.entries = new_buf  # old buffer freed when refcount drops to 0
 
-        # Slice-assign the whole document at once.
         end = self.size + n
         chunk = self.entries[self.size : end]
         chunk["fp"] = fps
@@ -391,253 +438,606 @@ class ShardBuffer:
 
     @property
     def doc_count(self) -> int:
-        """Number of unique documents buffered so far."""
         return len(self.to_external)
 
     def save(self, index_dir: str) -> None:
-        """Write the buffered entries as an index shard directory."""
+        """Write the buffered entries as a shard directory."""
         print(f"Exporting shard to {index_dir}...", end="", flush=True)
         n_docs = len(self.to_external)
 
-        # Pseudo-random doc ids: document i of insertion order becomes doc perm[i].
-        # The entries are regrouped by doc id (a stable sort keeps position order
-        # within a document); from here on, "doc" means the final doc id.
-        perm = self.rng.permutation(n_docs).astype(np.uint32)
-        doc_names = [self.to_external[i] for i in np.argsort(perm)]
+        # Doc ids are the names' ranks in hash order: document i of insertion order
+        # becomes doc perm[i]; the entries are regrouped by doc id (stably, keeping
+        # position order).
+        names = indexes.encode_doc_names(self.to_external)
+        order = indexes.doc_name_order(names)
+        perm = np.empty(n_docs, dtype=np.uint32)
+        perm[order] = np.arange(n_docs, dtype=np.uint32)
+        doc_names = names[order]
         docs = perm[self.entries["doc"][: self.size]]
         view = self.entries[: self.size][np.argsort(docs, kind="stable")]
         view["doc"] = np.sort(docs)
         del docs
-
-        # Forward index: the entries are now grouped by doc id, in increasing order,
-        # and in position order within a document.  Only the fingerprint ids remain
-        # to be computed.
         forward_bounds = np.zeros(n_docs + 1, dtype=np.uint64)
         np.cumsum(np.bincount(view["doc"], minlength=n_docs), out=forward_bounds[1:])
 
-        # One stable sort by fingerprint: it yields the sorted vocabulary, the
-        # fingerprint id of every entry, and the inverse lists (whose doc ids are
-        # sorted because the sort is stable and the entries are in doc id order).
+        # A stable sort by fingerprint gives the vocabulary and every entry's
+        # fingerprint id; within a fingerprint the doc ids stay increasing, so the
+        # distinct (fingerprint, doc) pairs give df and the heads.
         order = np.argsort(view["fp"], kind="stable")
         sorted_fp = view["fp"][order]
-        sorted_doc = view["doc"][order]
         is_new_fp = np.ones(len(sorted_fp), dtype=bool)
         is_new_fp[1:] = sorted_fp[1:] != sorted_fp[:-1]
         fingerprints = sorted_fp[is_new_fp]
-        sorted_fp_ids = (np.cumsum(is_new_fp) - 1).astype(indexes.FP_ID_DTYPE)
+        sorted_fp_ids = (np.cumsum(is_new_fp) - 1).astype(np.uint64)
+        del sorted_fp
 
         forward_entries = np.empty(len(view), dtype=indexes.FORWARD_DTYPE)
         forward_entries["fp"][order] = sorted_fp_ids  # scatter back to doc id order
         forward_entries["position"] = view["pos"]
 
-        # A fingerprint occurring several times in a document is one inverse entry.
-        keep = is_new_fp.copy()
-        keep[1:] |= sorted_doc[1:] != sorted_doc[:-1]
-        inverse_docs = sorted_doc[keep]
-        inverse_bounds = np.zeros(len(fingerprints) + 1, dtype=np.uint64)
-        np.cumsum(np.bincount(sorted_fp_ids[keep], minlength=len(fingerprints)), out=inverse_bounds[1:])
+        sorted_docs = view["doc"][order]
+        distinct = is_new_fp.copy()
+        distinct[1:] |= sorted_docs[1:] != sorted_docs[:-1]
+        pair_fps, pair_docs = sorted_fp_ids[distinct], sorted_docs[distinct]
+        del order, sorted_docs, sorted_fp_ids
+        df = np.bincount(pair_fps.astype(np.int64), minlength=len(fingerprints))
+        heads = pair_docs[_rank_in_group(pair_fps) < self.k].astype(indexes.DOC_ID_DTYPE)
 
-        DiskBasedDoubleIndex.save(
-            index_dir, self.meta, doc_names, fingerprints,
-            forward_bounds, forward_entries, inverse_bounds, inverse_docs,
-        )
+        ForwardIndex.save(index_dir, self.meta, doc_names, fingerprints, forward_bounds, forward_entries, df, heads, self.k)
         print("Done.")
 
 
+def _rank_in_group(keys: np.ndarray) -> np.ndarray:
+    """Rank of each element within its run of equal ``keys`` (0 for the first of a run)."""
+    n = len(keys)
+    if n == 0:
+        return np.empty(0, dtype=np.int64)
+    first = np.ones(n, dtype=bool)
+    first[1:] = keys[1:] != keys[:-1]
+    starts = np.flatnonzero(first)
+    return np.arange(n) - np.repeat(starts, np.diff(np.append(starts, n)))
+
+
+def _concat_ranges(starts: np.ndarray, lengths: np.ndarray) -> np.ndarray:
+    """Concatenation of ``arange(s, s + l)`` for each ``(s, l)``."""
+    lengths = np.asarray(lengths, dtype=np.int64)
+    total = int(lengths.sum())
+    if total == 0:
+        return np.empty(0, dtype=np.int64)
+    out_starts = np.concatenate(([0], np.cumsum(lengths)[:-1]))
+    return np.repeat(np.asarray(starts, dtype=np.int64) - out_starts, lengths) + np.arange(total)
+
+
 #####################################################
-# STEP 2: MERGE SHARDS INTO A SINGLE INDEX
+# STEP 2: MERGE
 #####################################################
 
-# Peak heap bytes per entry of a range inside a worker: the gathered entries (8-12 B),
-# the sort key of every entry (8-12 B), the sort order (8 B) and the sorted copies,
-# plus the sort's temporaries.  The value below leaves headroom for the interpreter
-# and for ranges that come out larger than planned.
-_BYTES_PER_ENTRY = 80
+# Peak heap bytes per gathered fingerprint of a range inside a merging worker: the
+# hashes and df, the unique copy, the inverse index, the translation ids, the head
+# entries (fingerprint and doc per entry) and the sorts' temporaries.
+_BYTES_PER_FINGERPRINT = 128
+
+# Peak heap bytes per forward entry held by a worker handling a doc range: the
+# packed entries, their fingerprint ids, the translated copy, the reordering index.
+_BYTES_PER_ENTRY = 48
 
 
 class Merger:
-    """Merges index directories into one, with fixed resource limits.
+    """Merges partial index directories into one partial index.
 
     Args:
         n_workers: Number of worker processes (default: the CPUs available to this
             process).
-        max_memory_gb: Memory budget shared by the workers.  It only determines how
-            many fingerprint and doc ranges the merge is split into; a smaller
-            budget means more, smaller ranges (default: 80% of the memory currently
-            available).
+        max_memory_gb: Memory budget shared by the workers; it only sets how many
+            fingerprint and doc ranges the work is cut into (default: 80% of the
+            memory currently available).
     """
 
     def __init__(self, n_workers: Optional[int] = None, max_memory_gb: Optional[float] = None):
         self.n_workers, self.max_memory_gb = _resolve_resources(n_workers, max_memory_gb)
 
     def merge_dir(self, shards_dir: str, output_dir: str) -> None:
-        """Merge every index found in shards_dir (subdirectories containing a
-        meta.json, in sorted order) into a single index in output_dir."""
+        """Merge every index found in ``shards_dir`` (subdirectories holding a
+        meta.json, in sorted order)."""
         self.merge(_find_indexes(shards_dir), output_dir)
 
     def merge(self, index_dirs: List[str], output_dir: str) -> None:
-        """Merge several index directories into one.
-
-        The inputs can be shards produced by Indexer.index_file() or any
-        DiskBasedDoubleIndex directory, including the output of a previous merge.
-        Document ids are assumed to be unique across the inputs: no deduplication is
-        performed.
-        """
+        """Merge partial indexes with equal fingerprint parameters and head lengths
+        (document ids are assumed unique across them)."""
         if not index_dirs:
             raise ValueError("At least one index directory must be provided")
         print(f"Merging {len(index_dirs)} indexes into {output_dir}")
 
-        meta = _common_meta(index_dirs)
+        meta, k = _common_meta(index_dirs)
         os.makedirs(output_dir, exist_ok=True)
         parts_dir = os.path.join(output_dir, "_parts")
         os.makedirs(parts_dir, exist_ok=True)
 
-        # Doc ids: the inputs are interleaved (see _interleave), so a merged doc id
-        # range is a contiguous local range of every input.  The per-input tables
-        # local doc id -> merged doc id are the doc counterpart of the fingerprint
-        # translation tables written in pass 2.
-        n_input_docs = [_npy_length(os.path.join(d, indexes.DOC_NAME_OFFSETS_FILE)) - 1 for d in index_dirs]
-        n_docs = sum(n_input_docs)
-        if n_docs >= 2**32:
-            raise ValueError("Merged index would exceed the 32-bit document id limit")
+        # Doc ids and names.  The per-input tables local doc id -> merged doc id are
+        # the doc counterpart of the fingerprint translation tables of pass 2.
+        doc_maps = _merge_doc_names(index_dirs, output_dir)
+        n_docs = sum(len(m) for m in doc_maps)
         doc_map_paths = [os.path.join(parts_dir, f"docs-{s:05d}.npy") for s in range(len(index_dirs))]
-        doc_maps = _interleave(n_input_docs)
         for path, doc_map in zip(doc_map_paths, doc_maps):
+            assert np.all(np.diff(doc_map.astype(np.int64)) > 0)  # what makes heads mergeable
             np.save(path, doc_map)
-        _merge_doc_names(index_dirs, output_dir, doc_maps)
         del doc_maps
 
-        # Sizes come from the .npy headers.
-        n_inverse = [_npy_length(os.path.join(d, indexes.INVERSE_DOCS_FILE)) for d in index_dirs]
         n_forward = [_npy_length(os.path.join(d, indexes.FORWARD_ENTRIES_FILE)) for d in index_dirs]
         n_input_fps = [_npy_length(os.path.join(d, indexes.FINGERPRINTS_FILE)) for d in index_dirs]
-        total_inverse, total_forward = sum(n_inverse), sum(n_forward)
+        total_forward, total_input_fps = sum(n_forward), sum(n_input_fps)
 
-        # Pass 1: distinct fingerprints per range, hence the merged id of each range's first one.
-        bounds = self._partition_bounds(index_dirs, total_inverse)
+        # Pass 1: distinct fingerprints and head entries per range, hence where each
+        # range starts in the output.
+        bounds = self._partition_bounds(index_dirs, total_input_fps)
         ranges = list(zip(bounds[:-1], bounds[1:]))
         print(f"Counting fingerprints of {len(ranges)} ranges with {self.n_workers} workers...", flush=True)
-        counts = self._run(_count_range, [(index_dirs, lo, hi) for lo, hi in ranges], "ranges")
-        fp_bases = np.concatenate(([0], np.cumsum(counts))).tolist()
-        n_fps = fp_bases[-1]
-        if n_fps >= 2**32:
-            raise ValueError("Merged index would exceed the 32-bit fingerprint id limit")
+        counts = self._run(_count_range, [(index_dirs, lo, hi, k) for lo, hi in ranges], "ranges")
+        fp_bases = np.concatenate(([0], np.cumsum([n for n, _ in counts]))).tolist()
+        head_bases = np.concatenate(([0], np.cumsum([n for _, n in counts]))).tolist()
+        n_fps, n_head_entries = fp_bases[-1], head_bases[-1]
+        if n_fps > indexes.MAX_FP_ID:
+            raise ValueError(f"Merged index would exceed the {indexes.FP_BITS}-bit fingerprint id limit")
 
         # Preallocate the outputs; workers fill disjoint slices in place.
         out = {
             indexes.FINGERPRINTS_FILE: (np.uint64, n_fps),
-            indexes.INVERSE_BOUNDS_FILE: (indexes.BOUNDS_DTYPE, n_fps + 1),
-            indexes.INVERSE_DOCS_FILE: (indexes.DOC_ID_DTYPE, total_inverse),
-            indexes.FORWARD_BOUNDS_FILE: (indexes.BOUNDS_DTYPE, n_docs + 1),
-            indexes.FORWARD_ENTRIES_FILE: (indexes.FORWARD_DTYPE, total_forward),
+            indexes.FINGERPRINT_BLOCKS_FILE: (np.uint64, -(-n_fps // indexes.FINGERPRINT_BLOCK)),
+            indexes.DF_FILE: (indexes.DF_DTYPE, n_fps),
+            indexes.HEADS_FILE: (indexes.DOC_ID_DTYPE, n_head_entries),
+            indexes.FORWARD_BOUNDS_FILE: (np.uint64, n_docs + 1),
+            indexes.FORWARD_ENTRIES_FILE: (indexes.ENTRY_DTYPE, total_forward),
         }
         for name, (dtype, n) in out.items():
             np.lib.format.open_memmap(os.path.join(output_dir, name), mode="w+", dtype=dtype, shape=(n,))
+        remap_dtype = np.uint32 if n_fps < 2**32 else np.uint64
         remap_paths = [os.path.join(parts_dir, f"remap-{s:05d}.npy") for s in range(len(index_dirs))]
         for path, n in zip(remap_paths, n_input_fps):
-            np.lib.format.open_memmap(path, mode="w+", dtype=indexes.FP_ID_DTYPE, shape=(n,))
+            np.lib.format.open_memmap(path, mode="w+", dtype=remap_dtype, shape=(n,))
 
-        # Pass 2: merged fingerprints, inverse lists and id translation tables, per range.
+        # Pass 2: fingerprints, df, heads and translation tables, per range.
         print(f"Merging {len(ranges)} fingerprint ranges with {self.n_workers} workers...", flush=True)
         tasks = [
-            (index_dirs, doc_map_paths, remap_paths, output_dir, lo, hi, fp_base)
-            for (lo, hi), fp_base in zip(ranges, fp_bases)
+            (index_dirs, doc_map_paths, remap_paths, output_dir, lo, hi, k, fp_base, head_base)
+            for (lo, hi), fp_base, head_base in zip(ranges, fp_bases, head_bases)
         ]
         merged = self._run(_merge_range, tasks, "ranges")
-        if sum(n for n, _ in merged) != n_fps or sum(n for _, n in merged) != total_inverse:
-            raise RuntimeError("Merged fingerprint or inverse entry counts do not match the inputs")
-        _write_at(os.path.join(output_dir, indexes.INVERSE_BOUNDS_FILE), n_fps,
-                  np.array([total_inverse], dtype=indexes.BOUNDS_DTYPE))
+        if sum(n for n, _ in merged) != n_fps or sum(n for _, n in merged) != n_head_entries:
+            raise RuntimeError("Merged fingerprint counts do not match the inputs")
 
-        # Pass 3: forward index, by merged doc id range.  Doc ids are shuffled, so
-        # equal-width ranges hold about equal numbers of entries.
-        n_parts = max(self.n_workers, -(-total_forward // self._entries_per_part()))
-        doc_bounds = np.linspace(0, n_docs, min(n_parts, max(n_docs, 1)) + 1).astype(np.int64).tolist()
-        doc_ranges = list(zip(doc_bounds[:-1], doc_bounds[1:]))
+        # Pass 3: forward index, by merged doc id range (doc ids follow the name
+        # hashes, so equal-width ranges hold about equal numbers of entries).
+        doc_ranges = _doc_ranges(n_docs, total_forward, self.n_workers, self.max_memory_gb)
         print(f"Merging the forward index in {len(doc_ranges)} doc ranges with {self.n_workers} workers...", flush=True)
-        tasks = [
-            (index_dirs, doc_map_paths, remap_paths, output_dir, lo, hi) for lo, hi in doc_ranges
-        ]
+        tasks = [(index_dirs, doc_map_paths, remap_paths, output_dir, lo, hi) for lo, hi in doc_ranges]
         merged = self._run(_merge_doc_range, tasks, "ranges")
         if sum(n for n, _ in merged) != n_docs or sum(n for _, n in merged) != total_forward:
             raise RuntimeError("Merged document or forward entry counts do not match the inputs")
-        _write_at(os.path.join(output_dir, indexes.FORWARD_BOUNDS_FILE), n_docs,
-                  np.array([total_forward], dtype=indexes.BOUNDS_DTYPE))
+        _write_at(os.path.join(output_dir, indexes.FORWARD_BOUNDS_FILE), n_docs, np.array([total_forward], dtype=np.uint64))
 
-        write_fingerprint_blocks(output_dir)
+        _write_head_blocks(output_dir, k)
         shutil.rmtree(parts_dir)
-        # meta.json is written last: its presence marks a complete index directory.
-        with open(os.path.join(output_dir, indexes.META_FILE), "w", encoding="utf-8") as f:
-            json.dump(meta, f)
-        print(
-            f"Merged index: {n_docs:,} documents, {n_fps:,} unique fingerprints, "
-            f"{total_forward:,} forward entries, {total_inverse:,} inverse entries. Done."
-        )
+        indexes.write_meta(output_dir, meta, k, final=False)
+        print(f"Merged index: {n_docs:,} documents, {n_fps:,} fingerprints, {total_forward:,} forward entries. Done.")
 
     def _run(self, fn, tasks: list, unit: str) -> list:
-        """Run fn over the tasks in a process pool; results in task order."""
-        results = [None] * len(tasks)
-        progress = _Progress(len(tasks), unit)
-        # A ProcessPoolExecutor (unlike multiprocessing.Pool) fails every pending task
-        # when a worker is killed, e.g. by the OOM killer of a SLURM job, instead of
-        # silently replacing the worker and waiting forever for the lost task.
-        pool = ProcessPoolExecutor(self.n_workers, mp_context=mp.get_context("spawn"))
-        try:
-            pending = {pool.submit(fn, task): k for k, task in enumerate(tasks)}
-            while pending:
-                done, _ = wait(pending, timeout=progress.seconds_to_next_report(), return_when=FIRST_COMPLETED)
-                for future in done:
-                    results[pending.pop(future)] = future.result()  # re-raises a worker's exception
-                progress.update(len(done))
-        except BrokenProcessPool as e:
-            raise RuntimeError(
-                "A merge worker died unexpectedly (most likely killed by the kernel for "
-                "running out of memory): lower n_workers or raise the job's memory limit."
-            ) from e
-        finally:
-            pool.shutdown(wait=True, cancel_futures=True)
-        return results
+        return _run_pool(self.n_workers, fn, tasks, unit)
 
-    def _entries_per_part(self) -> int:
-        """Entries one worker may hold at once, from its share of the memory budget."""
-        return max(1, int(self.max_memory_gb * 2**30 / self.n_workers / _BYTES_PER_ENTRY))
+    def _partition_bounds(self, index_dirs: List[str], total_fps: int) -> List[int]:
+        """Cut the 64-bit hash space into ranges gathering about equal numbers of
+        input fingerprints: at least ``n_workers`` ranges, and enough for one range to
+        fit a worker's share of the memory budget.
 
-    def _partition_bounds(self, index_dirs: List[str], total_entries: int) -> List[int]:
-        """Split the 64-bit fingerprint space into ranges of about equal inverse entry counts.
-
-        The number of ranges is the larger of n_workers (so every worker has a job)
-        and the count needed for one range's entries to fit the per-worker share of
-        the memory budget.  Fingerprints are far from uniform (winnowing keeps the
-        smallest of each window), so the bounds are approximate entry-count quantiles:
-        every input contributes the fingerprints found at evenly spaced entry ranks
-        (100 per range), each standing for that many entries; the bounds are read off
-        the sorted, weighted samples.  Returns strictly increasing boundaries from 0 to
-        2**64, normally n_parts + 1 of them.
+        Hashes are far from uniform, so the cuts are quantiles estimated from the
+        hashes at evenly spaced ranks of every input's sorted vocabulary.  Returns
+        strictly increasing boundaries from 0 to 2**64.
         """
-        n_parts = max(self.n_workers, -(-total_entries // self._entries_per_part()))
+        per_part = max(1, int(self.max_memory_gb * 2**30 / self.n_workers / _BYTES_PER_FINGERPRINT))
+        n_parts = max(self.n_workers, -(-total_fps // per_part))
         samples, weights = [], []
         for index_dir in index_dirs:
             fingerprints = np.load(os.path.join(index_dir, indexes.FINGERPRINTS_FILE), mmap_mode="r")
-            inverse_bounds = np.load(os.path.join(index_dir, indexes.INVERSE_BOUNDS_FILE), mmap_mode="r")
-            n = int(inverse_bounds[-1])
-            if n:  # fingerprint of the entry at each sampled rank
-                ranks = np.linspace(0, n, 100 * n_parts, endpoint=False).astype(np.uint64)
-                at = np.searchsorted(inverse_bounds, ranks, side="right") - 1
-                samples.append(fingerprints[at])
-                weights.append(np.full(len(at), n / len(at)))
+            n = len(fingerprints)
+            if n:
+                ranks = np.linspace(0, n, 100 * n_parts, endpoint=False).astype(np.int64)
+                samples.append(fingerprints[ranks])
+                weights.append(np.full(len(ranks), n / len(ranks)))
         if not samples:
             return [0, 2**64]
         samples, weights = np.concatenate(samples), np.concatenate(weights)
         order = np.argsort(samples)
         cumulative = np.cumsum(weights[order])
-        targets = np.arange(1, n_parts) * (total_entries / n_parts)
+        targets = np.arange(1, n_parts) * (total_fps / n_parts)
         cuts = samples[order][np.minimum(np.searchsorted(cumulative, targets), len(order) - 1)]
         bounds = [0, *sorted(set(cuts.tolist()) - {0}), 2**64]
         print(
-            f"Splitting {total_entries:,} inverse entries into {len(bounds) - 1} fingerprint ranges "
-            f"(~{total_entries // n_parts:,} entries, ~{total_entries / n_parts * _BYTES_PER_ENTRY / 2**30:.1f} GB per worker)"
+            f"Splitting {total_fps:,} input fingerprints into {len(bounds) - 1} ranges "
+            f"(~{total_fps // n_parts:,} fingerprints, ~{total_fps / n_parts * _BYTES_PER_FINGERPRINT / 2**30:.1f} GB per worker)"
         )
         return bounds
+
+
+def _doc_ranges(n_docs: int, n_entries: int, n_workers: int, max_memory_gb: float) -> List[Tuple[int, int]]:
+    """Equal-width doc id ranges: at least ``n_workers``, and enough for one range's
+    entries to fit a worker's share of the memory budget."""
+    per_part = max(1, int(max_memory_gb * 2**30 / n_workers / _BYTES_PER_ENTRY))
+    n_parts = min(max(n_workers, -(-n_entries // per_part)), max(n_docs, 1))
+    doc_bounds = np.linspace(0, n_docs, n_parts + 1).astype(np.int64).tolist()
+    return list(zip(doc_bounds[:-1], doc_bounds[1:]))
+
+
+def _common_meta(index_dirs: List[str]) -> Tuple[Dict[str, Any], int]:
+    """The fingerprint parameters and head length shared by all inputs, raising if
+    they differ or if an input is a final index."""
+    meta, k = None, None
+    for index_dir in index_dirs:
+        source_meta, source_k, final = indexes.read_meta(index_dir)
+        if final:
+            raise ValueError(f"{index_dir} is a final index (singletons dropped) and cannot be merged")
+        if meta is not None and source_meta != meta:
+            raise ValueError(f"Incompatible fingerprint metadata in {index_dir}")
+        if k is not None and source_k != k:
+            raise ValueError(f"Head length {source_k} of {index_dir} differs from the other inputs' ({k})")
+        meta, k = source_meta, source_k
+    return meta, k
+
+
+def _merge_doc_names(index_dirs: List[str], output_dir: str) -> List[np.ndarray]:
+    """Write the document names of the merged index, in merged doc id order (the
+    rank of every name among all inputs' names in hash order), and return, per
+    input, the increasing array ``local doc id -> merged doc id``."""
+    inputs = [np.asarray(np.load(os.path.join(d, indexes.DOC_NAMES_FILE), mmap_mode="r")) for d in index_dirs]
+    width = max(a.dtype.itemsize for a in inputs)
+    names = np.concatenate([a.astype(f"S{width}") for a in inputs])
+    order = indexes.doc_name_order(names)
+    merged = np.empty(len(names), dtype=indexes.DOC_ID_DTYPE)
+    merged[order] = np.arange(len(names), dtype=indexes.DOC_ID_DTYPE)
+    names = names[order]
+    repeated = int(np.count_nonzero(names[1:] == names[:-1]))
+    if repeated:
+        print(f"Warning: {repeated:,} document names occur in several inputs", flush=True)
+    indexes.write_doc_names(output_dir, names)
+    print(f"Merged document table: {len(names):,} documents.")
+    starts = np.concatenate(([0], np.cumsum([len(a) for a in inputs]))).tolist()
+    return [merged[a:b] for a, b in zip(starts, starts[1:])]
+
+
+_INDEXES: Dict[str, ForwardIndex] = {}  # indexes opened by this worker process
+
+
+def _open_index(index_dir: str) -> ForwardIndex:
+    if index_dir not in _INDEXES:
+        _INDEXES[index_dir] = ForwardIndex(index_dir)
+    return _INDEXES[index_dir]
+
+
+def _locate_range(index_dir: str, lo: int, hi: int) -> Tuple[np.ndarray, int, np.ndarray, np.ndarray]:
+    """The fingerprints of one partial input lying in the hash range [lo, hi): their
+    hashes, the id of the first one, their df and their concatenated heads (views on
+    the memory-mapped files)."""
+    index = _open_index(index_dir)
+    fingerprints = index.fingerprints
+    i = int(np.searchsorted(fingerprints, np.uint64(lo)))
+    j = len(fingerprints) if hi >= 2**64 else int(np.searchsorted(fingerprints, np.uint64(hi)))
+    return fingerprints[i:j], i, index.df[i:j], index.head_range(i, j)
+
+
+def _gather_range(index_dirs: List[str], lo: int, hi: int):
+    """The inputs' slices of [lo, hi) (see ``_locate_range``), the unique hashes, the
+    index of each gathered hash in them, and the merged df (int64)."""
+    located = [_locate_range(d, lo, hi) for d in index_dirs]
+    hashes = np.concatenate([np.asarray(h) for h, _, _, _ in located])
+    dfs = np.concatenate([np.asarray(d, dtype=np.int64) for _, _, d, _ in located])
+    unique_fps, inverse = np.unique(hashes, return_inverse=True)
+    merged_df = np.bincount(inverse, weights=dfs, minlength=len(unique_fps)).astype(np.int64)
+    return located, unique_fps, inverse, merged_df
+
+
+def _count_range(task) -> Tuple[int, int]:
+    """Pool job: number of distinct fingerprints and of head entries of the hash
+    range [lo, hi) across the inputs."""
+    index_dirs, lo, hi, k = task
+    _, _, _, merged_df = _gather_range(index_dirs, lo, hi)
+    return len(merged_df), int(indexes.head_lengths(merged_df, k).sum())
+
+
+def _merge_range(task) -> Tuple[int, int]:
+    """Pool job: write the merged fingerprints, df, heads and lookup blocks of the
+    hash range [lo, hi), from id ``fp_base`` and head offset ``head_base`` on, and
+    each input's translation table for the range.  Returns the numbers written."""
+    index_dirs, doc_map_paths, remap_paths, output_dir, lo, hi, k, fp_base, head_base = task
+    located, unique_fps, inverse, merged_df = _gather_range(index_dirs, lo, hi)
+    heads = _merged_heads(located, doc_map_paths, inverse, merged_df, k)
+
+    _write_at(os.path.join(output_dir, indexes.FINGERPRINTS_FILE), fp_base, unique_fps)
+    _write_at(os.path.join(output_dir, indexes.DF_FILE), fp_base, merged_df.astype(indexes.DF_DTYPE))
+    _write_at(os.path.join(output_dir, indexes.HEADS_FILE), head_base, heads)
+    first_block, blocks = _block_entries(unique_fps, fp_base)
+    _write_at(os.path.join(output_dir, indexes.FINGERPRINT_BLOCKS_FILE), first_block, blocks, sync=False)
+    offset = 0
+    for remap_path, (input_fps, first_id, _, _) in zip(remap_paths, located):
+        n = len(input_fps)
+        if n:
+            remap = np.load(remap_path, mmap_mode="r")
+            _write_at(remap_path, first_id, (fp_base + inverse[offset : offset + n]).astype(remap.dtype), sync=False)
+        offset += n
+    return len(unique_fps), len(heads)
+
+
+def _merged_heads(located, doc_map_paths, inverse: np.ndarray, merged_df: np.ndarray, k: int) -> np.ndarray:
+    """The merged heads of a gathered range, concatenated in the order of the unique
+    hashes: the mapped head entries of every input, sorted by merged fingerprint then
+    doc id, cut to the first ``min(df, k)`` of each fingerprint."""
+    head_fps, head_docs, offset = [], [], 0
+    for (input_fps, _, input_df, input_heads), doc_map_path in zip(located, doc_map_paths):
+        n = len(input_fps)
+        if n:
+            head_fps.append(np.repeat(inverse[offset : offset + n], indexes.head_lengths(input_df, k)))
+            head_docs.append(np.load(doc_map_path, mmap_mode="r")[np.asarray(input_heads)])
+        offset += n
+    if not head_fps:
+        return np.empty(0, dtype=indexes.DOC_ID_DTYPE)
+    head_fps, head_docs = np.concatenate(head_fps), np.concatenate(head_docs)
+    order = np.lexsort((head_docs, head_fps))
+    head_fps, head_docs = head_fps[order], head_docs[order]
+    heads = head_docs[_rank_in_group(head_fps) < k]
+    assert len(heads) == indexes.head_lengths(merged_df, k).sum(), "the inputs' heads do not add up"
+    return np.ascontiguousarray(heads, dtype=indexes.DOC_ID_DTYPE)
+
+
+def _block_entries(sorted_hashes: np.ndarray, rank_base: int) -> Tuple[int, np.ndarray]:
+    """The entries of ``fingerprint_blocks`` falling in a slice of the hash order that
+    starts at rank ``rank_base``: ``(index of the first one, values)``."""
+    block = indexes.FINGERPRINT_BLOCK
+    first_rank = -(-rank_base // block) * block
+    return first_rank // block, sorted_hashes[first_rank - rank_base :: block]
+
+
+def _merge_doc_range(task) -> Tuple[int, int]:
+    """Pool job: write in place the forward entries and bounds of the merged doc id
+    range [lo, hi), fingerprint ids translated.  Returns the range's numbers of
+    documents and of entries."""
+    index_dirs, doc_map_paths, remap_paths, output_dir, lo, hi = task
+    # In every input, the documents of the range are the contiguous local range
+    # [a, b); merged entries being in doc id order, the range's entries start after
+    # every input's entries of smaller merged ids.
+    entry_start = 0
+    merged_ids, lengths, entries = [], [], []
+    for index_dir, doc_map_path, remap_path in zip(index_dirs, doc_map_paths, remap_paths):
+        doc_map = np.load(doc_map_path, mmap_mode="r")
+        a, b = np.searchsorted(doc_map, [lo, hi]).tolist()
+        bounds = np.load(os.path.join(index_dir, indexes.FORWARD_BOUNDS_FILE), mmap_mode="r")
+        entry_start += int(bounds[a])
+        if b > a:
+            local_bounds = np.asarray(bounds[a : b + 1]).astype(np.int64)
+            forward = np.load(os.path.join(index_dir, indexes.FORWARD_ENTRIES_FILE), mmap_mode="r")
+            chunk = np.array(forward[local_bounds[0] : local_bounds[-1]])
+            remap = np.load(remap_path, mmap_mode="r")
+            chunk = indexes.replace_fp_ids(chunk, remap[indexes.entry_fp_ids(chunk)])
+            merged_ids.append(np.asarray(doc_map[a:b]))
+            lengths.append(np.diff(local_bounds))
+            entries.append(chunk)
+    if not merged_ids:
+        return 0, 0
+    merged_ids, lengths, entries = map(np.concatenate, (merged_ids, lengths, entries))
+    entries, out_starts = _by_doc_id(merged_ids, lengths, entries)
+    _write_at(os.path.join(output_dir, indexes.FORWARD_ENTRIES_FILE), entry_start, entries)
+    _write_at(os.path.join(output_dir, indexes.FORWARD_BOUNDS_FILE), lo, (entry_start + out_starts).astype(np.uint64))
+    return len(lengths), len(entries)
+
+
+def _by_doc_id(doc_ids: np.ndarray, lengths: np.ndarray, entries: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+    """Reorder the documents' entries (``lengths[d]`` consecutive entries per document,
+    in the order given) by increasing doc id; returns the entries and the start of
+    each document."""
+    starts = np.concatenate(([0], np.cumsum(lengths)[:-1]))
+    order = np.argsort(doc_ids)
+    lengths, starts = lengths[order], starts[order]
+    out_starts = np.concatenate(([0], np.cumsum(lengths)[:-1]))
+    return entries[_concat_ranges(starts, lengths)], out_starts
+
+
+#####################################################
+# STEP 3: FINALISATION
+#####################################################
+
+# Peak heap bytes per fingerprint of an id chunk inside a finalising worker: hash,
+# df, new id, the kept subset and its head entries (a few per shared fingerprint).
+_BYTES_PER_FINALISED_FINGERPRINT = 96
+
+
+class Finaliser:
+    """Turns a partial index into a final one (see the module docstring, step 3).
+    Arguments as for ``Merger``."""
+
+    def __init__(self, n_workers: Optional[int] = None, max_memory_gb: Optional[float] = None):
+        self.n_workers, self.max_memory_gb = _resolve_resources(n_workers, max_memory_gb)
+
+    def finalise(self, partial_dir: str, output_dir: str, fingerprint_hashes: bool = True) -> None:
+        """Write the final index of ``partial_dir`` to ``output_dir``; without the
+        fingerprint hash table if ``fingerprint_hashes`` is False (see ``build_index``)."""
+        meta, k, final = indexes.read_meta(partial_dir)
+        if final:
+            raise ValueError(f"{partial_dir} already is a final index")
+        print(f"Finalising {partial_dir} into {output_dir}")
+        os.makedirs(output_dir, exist_ok=True)
+        parts_dir = os.path.join(output_dir, "_parts")
+        os.makedirs(parts_dir, exist_ok=True)
+        shutil.copyfile(os.path.join(partial_dir, indexes.DOC_NAMES_FILE), os.path.join(output_dir, indexes.DOC_NAMES_FILE))
+        n_fps = _npy_length(os.path.join(partial_dir, indexes.FINGERPRINTS_FILE))
+        n_docs = _npy_length(os.path.join(partial_dir, indexes.FORWARD_BOUNDS_FILE)) - 1
+        n_entries = _npy_length(os.path.join(partial_dir, indexes.FORWARD_ENTRIES_FILE))
+
+        # Pass 1: kept fingerprints and head entries per id chunk, hence where each
+        # chunk's kept fingerprints start in the output.
+        per_chunk = max(1, int(self.max_memory_gb * 2**30 / self.n_workers / _BYTES_PER_FINALISED_FINGERPRINT))
+        n_chunks = min(max(self.n_workers, -(-n_fps // per_chunk)), max(n_fps, 1))
+        chunk_bounds = np.linspace(0, n_fps, n_chunks + 1).astype(np.int64).tolist()
+        chunks = list(zip(chunk_bounds[:-1], chunk_bounds[1:]))
+        print(f"Counting the shared fingerprints of {len(chunks)} id chunks with {self.n_workers} workers...", flush=True)
+        counts = _run_pool(self.n_workers, _count_chunk, [(partial_dir, lo, hi, k) for lo, hi in chunks], "chunks")
+        id_bases = np.concatenate(([0], np.cumsum([n for n, _ in counts]))).tolist()
+        head_bases = np.concatenate(([0], np.cumsum([n for _, n in counts]))).tolist()
+        n_kept, n_head_entries = id_bases[-1], head_bases[-1]
+
+        out = {
+            indexes.DF_FILE: (indexes.DF_DTYPE, n_kept),
+            indexes.HEADS_FILE: (indexes.DOC_ID_DTYPE, n_head_entries),
+            indexes.FORWARD_BOUNDS_FILE: (np.uint64, n_docs + 1),
+        }
+        if fingerprint_hashes:
+            out[indexes.FINGERPRINTS_FILE] = (np.uint64, n_kept)
+            out[indexes.FINGERPRINT_BLOCKS_FILE] = (np.uint64, -(-n_kept // indexes.FINGERPRINT_BLOCK))
+        for name, (dtype, n) in out.items():
+            np.lib.format.open_memmap(os.path.join(output_dir, name), mode="w+", dtype=dtype, shape=(n,))
+        remap_path = os.path.join(parts_dir, "remap.npy")
+        np.lib.format.open_memmap(remap_path, mode="w+", dtype=np.uint64, shape=(n_fps,))
+
+        # Pass 2: the kept fingerprints, df, heads and lookup blocks, and the
+        # translation table, per chunk.
+        print(f"Compacting {n_kept:,} shared fingerprints in {len(chunks)} chunks with {self.n_workers} workers...", flush=True)
+        tasks = [
+            (partial_dir, output_dir, remap_path, lo, hi, k, id_base, head_base, fingerprint_hashes)
+            for (lo, hi), id_base, head_base in zip(chunks, id_bases, head_bases)
+        ]
+        _run_pool(self.n_workers, _finalise_chunk, tasks, "chunks")
+
+        # Pass 3: forward entries translated and filtered, by doc range, into parts.
+        doc_ranges = _doc_ranges(n_docs, n_entries, self.n_workers, self.max_memory_gb)
+        print(f"Filtering the forward index in {len(doc_ranges)} doc ranges with {self.n_workers} workers...", flush=True)
+        tasks = [(partial_dir, remap_path, parts_dir, r, lo, hi) for r, (lo, hi) in enumerate(doc_ranges)]
+        counts = _run_pool(self.n_workers, _filter_doc_range, tasks, "ranges")
+        entry_starts = np.concatenate(([0], np.cumsum(counts)[:-1])).tolist()
+        total_entries = int(sum(counts))
+
+        # Pass 4: the parts into place.
+        np.lib.format.open_memmap(os.path.join(output_dir, indexes.FORWARD_ENTRIES_FILE), mode="w+", dtype=indexes.ENTRY_DTYPE, shape=(total_entries,))
+        tasks = [(parts_dir, r, output_dir, lo, start) for r, ((lo, _), start) in enumerate(zip(doc_ranges, entry_starts))]
+        _run_pool(self.n_workers, _place_doc_range, tasks, "ranges")
+        _write_at(os.path.join(output_dir, indexes.FORWARD_BOUNDS_FILE), n_docs, np.array([total_entries], dtype=np.uint64))
+
+        _write_head_blocks(output_dir, k)
+        shutil.rmtree(parts_dir)
+        indexes.write_meta(output_dir, meta, k, final=True)
+        print(
+            f"Final index: {n_docs:,} documents, {n_kept:,} of {n_fps:,} fingerprints kept "
+            f"(the rest are singletons), {total_entries:,} of {n_entries:,} forward entries. Done."
+        )
+
+
+def _count_chunk(task) -> Tuple[int, int]:
+    """Pool job: number of shared fingerprints and of their head entries among the
+    fingerprint ids [lo, hi)."""
+    partial_dir, lo, hi, k = task
+    df = np.asarray(_open_index(partial_dir).df[lo:hi], dtype=np.int64)
+    shared = df[df >= 2]
+    return len(shared), int(indexes.head_lengths(shared, k).sum())
+
+
+def _finalise_chunk(task) -> None:
+    """Pool job: write the shared fingerprints of the id chunk [lo, hi), with their df,
+    heads and (if ``fingerprint_hashes``) hashes and lookup blocks, from id ``id_base``
+    and head offset ``head_base`` on, and the chunk's translation table (``NO_FP``
+    for singletons)."""
+    partial_dir, output_dir, remap_path, lo, hi, k, id_base, head_base, fingerprint_hashes = task
+    index = _open_index(partial_dir)
+    df = np.asarray(index.df[lo:hi], dtype=np.int64)
+    shared = np.flatnonzero(df >= 2)
+    new_id = np.full(hi - lo, NO_FP, dtype=np.uint64)
+    new_id[shared] = np.uint64(id_base) + np.arange(len(shared), dtype=np.uint64)
+    _write_at(remap_path, lo, new_id, sync=False)
+    if not len(shared):
+        return
+    lengths = indexes.head_lengths(df, k)
+    head_starts = np.concatenate(([0], np.cumsum(lengths)[:-1]))
+    heads = np.asarray(index.head_range(lo, hi))[_concat_ranges(head_starts[shared], lengths[shared])]
+    _write_at(os.path.join(output_dir, indexes.DF_FILE), id_base, df[shared].astype(indexes.DF_DTYPE))
+    _write_at(os.path.join(output_dir, indexes.HEADS_FILE), head_base, heads)
+    if fingerprint_hashes:
+        hashes = np.asarray(index.fingerprints[lo:hi])[shared]
+        _write_at(os.path.join(output_dir, indexes.FINGERPRINTS_FILE), id_base, hashes)
+        first_block, blocks = _block_entries(hashes, id_base)
+        _write_at(os.path.join(output_dir, indexes.FINGERPRINT_BLOCKS_FILE), first_block, blocks, sync=False)
+
+
+def _filter_doc_range(task) -> int:
+    """Pool job: the forward entries of the doc range [lo, hi), ids translated and
+    singletons dropped, into part files (entries, and bounds relative to the range).
+    Returns the number of entries kept."""
+    partial_dir, remap_path, parts_dir, r, lo, hi = task
+    all_bounds = np.load(os.path.join(partial_dir, indexes.FORWARD_BOUNDS_FILE), mmap_mode="r")
+    bounds = np.asarray(all_bounds[lo : hi + 1]).astype(np.int64)
+    forward = np.load(os.path.join(partial_dir, indexes.FORWARD_ENTRIES_FILE), mmap_mode="r")
+    entries = np.array(forward[bounds[0] : bounds[-1]])
+    lengths = np.diff(bounds)
+    new_ids = np.load(remap_path, mmap_mode="r")[indexes.entry_fp_ids(entries)]
+    keep = new_ids != NO_FP
+    entries = indexes.replace_fp_ids(entries[keep], new_ids[keep])
+    lengths = np.bincount(np.repeat(np.arange(hi - lo), lengths)[keep], minlength=hi - lo)
+    _save_part(_part_path(parts_dir, "entries", r), entries)
+    _save_part(_part_path(parts_dir, "bounds", r), np.concatenate(([0], np.cumsum(lengths)[:-1])).astype(np.uint64))
+    return len(entries)
+
+
+def _place_doc_range(task) -> None:
+    """Pool job: copy the part files of doc range ``r`` (first doc ``lo``, first entry
+    ``entry_start``) into the forward index and delete them."""
+    parts_dir, r, output_dir, lo, entry_start = task
+    entries = np.load(_part_path(parts_dir, "entries", r), mmap_mode="r")
+    _write_at(os.path.join(output_dir, indexes.FORWARD_ENTRIES_FILE), entry_start, entries)
+    bounds = np.load(_part_path(parts_dir, "bounds", r)) + np.uint64(entry_start)
+    _write_at(os.path.join(output_dir, indexes.FORWARD_BOUNDS_FILE), lo, bounds)
+    del entries
+    for kind in ("entries", "bounds"):
+        os.remove(_part_path(parts_dir, kind, r))
+
+
+def _part_path(parts_dir: str, kind: str, r: int) -> str:
+    return os.path.join(parts_dir, f"{kind}-{r:05d}.npy")
+
+
+def _save_part(path: str, array: np.ndarray) -> None:
+    """``np.save``, then drop the data from the page cache (see ``_drop_cache``)."""
+    with open(path, "wb") as f:
+        np.save(f, array)
+        _drop_cache(f)
+
+
+#####################################################
+# Shared machinery
+#####################################################
+
+
+def _run_pool(n_workers: int, fn, tasks: list, unit: str, on_result=None) -> list:
+    """Run fn over the tasks in a process pool; results in task order.
+    ``on_result(task_index, result)``, if given, is called in the parent as each
+    task completes (in completion order); the result is then not kept."""
+    results = [None] * len(tasks)
+    progress = _Progress(len(tasks), unit)
+    # A ProcessPoolExecutor (unlike multiprocessing.Pool) fails every pending task
+    # when a worker is killed, e.g. by the OOM killer of a SLURM job, instead of
+    # silently replacing the worker and waiting forever for the lost task.
+    pool = ProcessPoolExecutor(n_workers, mp_context=mp.get_context("spawn"))
+    try:
+        pending = {pool.submit(fn, task): k for k, task in enumerate(tasks)}
+        while pending:
+            done, _ = wait(pending, timeout=progress.seconds_to_next_report(), return_when=FIRST_COMPLETED)
+            for future in done:
+                k = pending.pop(future)
+                result = future.result()  # re-raises a worker's exception
+                if on_result is None:
+                    results[k] = result
+                else:
+                    on_result(k, result)
+            progress.update(len(done))
+    except BrokenProcessPool as e:
+        raise RuntimeError(
+            "A worker died unexpectedly (most likely killed by the kernel for "
+            "running out of memory): lower n_workers or raise the job's memory limit."
+        ) from e
+    finally:
+        pool.shutdown(wait=True, cancel_futures=True)
+    return results
 
 
 class _Progress:
@@ -652,7 +1052,6 @@ class _Progress:
         return max(0.0, self.every - (time.monotonic() - self.last_print))
 
     def update(self, n_done: int) -> None:
-        """Record finished items; print when the interval has elapsed or all are done."""
         self.done += n_done
         if self.seconds_to_next_report() == 0 or self.done == self.total:
             self.last_print = time.monotonic()
@@ -664,224 +1063,46 @@ class _Progress:
             )
 
 
-def _common_meta(index_dirs: List[str]) -> Dict[str, Any]:
-    """Return the fingerprint parameters shared by all inputs, raising if they differ."""
-    meta = None
-    for index_dir in index_dirs:
-        with open(os.path.join(index_dir, indexes.META_FILE), "r", encoding="utf-8") as f:
-            source_meta = winnower.Winnower.from_metadata(json.load(f)).to_metadata()
-        if meta is not None and source_meta != meta:
-            raise ValueError(f"Incompatible fingerprint metadata in {index_dir}")
-        meta = source_meta
-    return meta
-
-
-def _interleave(counts: Sequence[int]) -> List[np.ndarray]:
-    """Assign merged doc ids to the documents of several inputs by interleaving them
-    proportionally: the document of local rank l out of n in an input gets a merged
-    rank close to l / n of the total, ties broken by input order.
-
-    Returns, for each input, the increasing array ``local doc id -> merged doc id``.
-    Within an input the local order is preserved, so any merged doc id range is a
-    contiguous local range of every input, and local ids being pseudo-random (see
-    ShardBuffer.save), merged ids are too.
-    """
-    keys = np.concatenate([(np.arange(n) + 0.5) / n for n in counts]) if sum(counts) else np.zeros(0)
-    merged = np.empty(len(keys), dtype=indexes.DOC_ID_DTYPE)
-    merged[np.argsort(keys, kind="stable")] = np.arange(len(keys), dtype=indexes.DOC_ID_DTYPE)
-    starts = np.concatenate(([0], np.cumsum(counts))).tolist()
-    return [merged[a:b] for a, b in zip(starts, starts[1:])]
-
-
-def _merge_doc_names(index_dirs: List[str], output_dir: str, doc_maps: List[np.ndarray]) -> None:
-    """Write the document name table of the merged index, where the document of
-    local id i in input s has merged id doc_maps[s][i]."""
-    names: List[Optional[bytes]] = [None] * sum(len(m) for m in doc_maps)
-    for index_dir, doc_map in zip(index_dirs, doc_maps):
-        offsets = np.load(os.path.join(index_dir, indexes.DOC_NAME_OFFSETS_FILE), mmap_mode="r")
-        raw = np.load(os.path.join(index_dir, indexes.DOC_NAME_BYTES_FILE), mmap_mode="r").tobytes()
-        bounds = offsets.tolist()
-        for merged_id, start, end in zip(doc_map.tolist(), bounds, bounds[1:]):
-            names[merged_id] = raw[start:end]
-    indexes.write_doc_names(output_dir, [name.decode("utf-8") for name in names])
-    print(f"Merged document table: {len(names):,} documents.")
-
-
-def _locate_range(index_dir: str, lo: int, hi: int) -> Tuple[np.ndarray, int, int, int]:
-    """Locate the fingerprints of one input lying in [lo, hi).
-
-    Returns their sorted array (a view on the memory-mapped file), the fingerprint id
-    of the first one, and the inverse entry range [start, end) they cover.
-    """
-    fingerprints = np.load(os.path.join(index_dir, indexes.FINGERPRINTS_FILE), mmap_mode="r")
-    inverse_bounds = np.load(os.path.join(index_dir, indexes.INVERSE_BOUNDS_FILE), mmap_mode="r")
-    i = int(np.searchsorted(fingerprints, np.uint64(lo)))
-    j = len(fingerprints) if hi >= 2**64 else int(np.searchsorted(fingerprints, np.uint64(hi)))
-    return fingerprints[i:j], i, int(inverse_bounds[i]), int(inverse_bounds[j])
-
-
-def _count_range(task) -> int:
-    """Pool job: number of distinct fingerprints in [lo, hi) across the inputs."""
-    index_dirs, lo, hi = task
-    slices = [np.asarray(_locate_range(d, lo, hi)[0]) for d in index_dirs]
-    return len(np.unique(np.concatenate(slices))) if slices else 0
-
-
-def _merge_range(task) -> Tuple[int, int]:
-    """Pool job: merge the fingerprint range [lo, hi) of every input, writing in place
-    the merged fingerprints (from id fp_base on), their inverse lists, and each
-    input's id translation table for that range.  Returns the range's number of
-    unique fingerprints and of inverse entries."""
-    index_dirs, doc_map_paths, remap_paths, output_dir, lo, hi, fp_base = task
-    located = [_locate_range(d, lo, hi) for d in index_dirs]
-    # Merged inverse entries are ordered by fingerprint, so those of this range
-    # start after every input's entries of smaller fingerprints.
-    entry_start = sum(start for _, _, start, _ in located)
-
-    # Gather (fingerprint, merged doc id) of every inverse entry.
-    fps, docs = [], []
-    for index_dir, doc_map_path, (input_fps, first_id, start, end) in zip(index_dirs, doc_map_paths, located):
-        if end > start:
-            inverse_bounds = np.load(os.path.join(index_dir, indexes.INVERSE_BOUNDS_FILE), mmap_mode="r")
-            inverse_docs = np.load(os.path.join(index_dir, indexes.INVERSE_DOCS_FILE), mmap_mode="r")
-            doc_map = np.load(doc_map_path, mmap_mode="r")
-            # int64: np.repeat refuses uint64 counts under numpy's "safe" casting.
-            lengths = np.diff(inverse_bounds[first_id : first_id + len(input_fps) + 1]).astype(np.int64)
-            fps.append(np.repeat(np.asarray(input_fps), lengths))
-            docs.append(doc_map[np.asarray(inverse_docs[start:end])])
-    if not fps:
-        return 0, 0
-    fps, docs = np.concatenate(fps), np.concatenate(docs)
-
-    # Sort by (fingerprint, doc id): inverse lists are sorted, and the inputs are
-    # interleaved so the merged ids of one list come from several inputs.
-    order = np.lexsort((docs, fps))
-    fps, docs = fps[order], docs[order]
-    del order
-    is_first = np.ones(len(fps), dtype=bool)
-    is_first[1:] = fps[1:] != fps[:-1]
-    first = np.flatnonzero(is_first)
-    unique_fps = fps[first]
-
-    _write_at(os.path.join(output_dir, indexes.FINGERPRINTS_FILE), fp_base, unique_fps)
-    _write_at(os.path.join(output_dir, indexes.INVERSE_BOUNDS_FILE), fp_base,
-              (entry_start + first).astype(indexes.BOUNDS_DTYPE))
-    _write_at(os.path.join(output_dir, indexes.INVERSE_DOCS_FILE), entry_start, docs)
-    for remap_path, (input_fps, first_id, _, _) in zip(remap_paths, located):
-        if len(input_fps):
-            merged_ids = fp_base + np.searchsorted(unique_fps, np.asarray(input_fps))
-            _write_at(remap_path, first_id, merged_ids.astype(indexes.FP_ID_DTYPE), sync=False)
-    return len(unique_fps), len(docs)
-
-
-def _merge_doc_range(task) -> Tuple[int, int]:
-    """Pool job: merge the forward index of the merged doc id range [lo, hi), writing
-    in place its entries (fingerprint ids translated) and its bounds.  Returns the
-    range's number of documents and of forward entries."""
-    index_dirs, doc_map_paths, remap_paths, output_dir, lo, hi = task
-
-    # In every input, the documents of the range are the contiguous local range
-    # [a, b); merged forward entries are ordered by doc id, so the entries of this
-    # range start after every input's entries of smaller merged ids.
-    entry_start = 0
-    merged_ids, lengths, entries = [], [], []
-    for index_dir, doc_map_path, remap_path in zip(index_dirs, doc_map_paths, remap_paths):
-        doc_map = np.load(doc_map_path, mmap_mode="r")
-        a, b = np.searchsorted(doc_map, [lo, hi]).tolist()
-        bounds = np.load(os.path.join(index_dir, indexes.FORWARD_BOUNDS_FILE), mmap_mode="r")
-        entry_start += int(bounds[a])
-        if b > a:
-            local_bounds = np.asarray(bounds[a : b + 1]).astype(np.int64)
-            forward = np.load(os.path.join(index_dir, indexes.FORWARD_ENTRIES_FILE), mmap_mode="r")
-            chunk = np.array(forward[local_bounds[0] : local_bounds[-1]])
-            chunk["fp"] = np.load(remap_path, mmap_mode="r")[chunk["fp"]]
-            merged_ids.append(np.asarray(doc_map[a:b]))
-            lengths.append(np.diff(local_bounds))
-            entries.append(chunk)
-    if not merged_ids:
-        return 0, 0
-    merged_ids, lengths, entries = map(np.concatenate, (merged_ids, lengths, entries))
-
-    # Order the documents by merged id and reorder their entries accordingly: the
-    # entries of the document at gathered position d are entries[starts[d] : starts[d] + lengths[d]].
-    starts = np.concatenate(([0], np.cumsum(lengths)[:-1]))
-    order = np.argsort(merged_ids)
-    lengths, starts = lengths[order], starts[order]
-    out_starts = np.concatenate(([0], np.cumsum(lengths)[:-1]))
-    # Entry k of the output comes from starts[d] + (k - out_starts[d]) for its doc d.
-    source = np.repeat(starts - out_starts, lengths) + np.arange(len(entries))
-    entries = entries[source]
-
-    _write_at(os.path.join(output_dir, indexes.FORWARD_ENTRIES_FILE), entry_start, entries)
-    _write_at(os.path.join(output_dir, indexes.FORWARD_BOUNDS_FILE), lo,
-              (entry_start + out_starts).astype(indexes.BOUNDS_DTYPE))
-    return len(order), len(entries)
-
-
 def _npy_length(path: str) -> int:
     """Number of entries of a 1-d .npy file (only the header is read)."""
     return np.load(path, mmap_mode="r").shape[0]
 
 
-def _write_at(path: str, start: int, array: np.ndarray, sync: bool = True) -> None:
-    """Write array over entries [start, start + len(array)) of a 1-d .npy file.
+def _write_head_blocks(index_dir: str, k: int) -> None:
+    df = np.load(os.path.join(index_dir, indexes.DF_FILE), mmap_mode="r")
+    np.save(os.path.join(index_dir, indexes.HEAD_BLOCKS_FILE), indexes.head_blocks(df, k))
 
-    With ``sync``, the file is written back and its page cache dropped at once: the
-    cache counts against the memory limit of a SLURM job (cgroup), so the gigabytes
-    streamed through a merge must not be left cached, or they compete with the
-    workers.  Small writes (the translation tables) skip this.
-    """
+
+def _drop_cache(f) -> None:
+    """Write a file back and drop it from the page cache: the cache counts against
+    the memory limit of a SLURM job (cgroup), so the gigabytes streamed through a
+    build must not compete with the workers."""
+    f.flush()
+    os.fsync(f.fileno())
+    if hasattr(os, "posix_fadvise"):
+        os.posix_fadvise(f.fileno(), 0, 0, os.POSIX_FADV_DONTNEED)
+
+
+def _write_at(path: str, start: int, array: np.ndarray, sync: bool = True) -> None:
+    """Write ``array`` over rows [start, start + len(array)) of a preallocated 1-d
+    .npy file; with ``sync`` (the large writes) the data is then dropped from the
+    page cache."""
     if not len(array):
         return
-    target = np.load(path, mmap_mode="r")  # for the header size and a sanity check
-    if array.dtype != target.dtype or start + len(array) > len(target):
-        raise ValueError(f"Cannot write {len(array)} {array.dtype} entries at {start} of {path}")
-    data_offset = target.offset
+    target = np.load(path, mmap_mode="r")  # for the header size and sanity checks
+    if array.dtype != target.dtype or array.ndim != 1 or start + len(array) > len(target):
+        raise ValueError(f"Cannot write {len(array)} {array.dtype} rows at {start} of {path}")
+    data_offset, itemsize = target.offset, target.dtype.itemsize
     del target
     with open(path, "r+b") as f:
-        f.seek(data_offset + start * array.dtype.itemsize)
+        f.seek(data_offset + start * itemsize)
         np.ascontiguousarray(array).tofile(f)
         if sync:
-            f.flush()
-            os.fsync(f.fileno())
-            if hasattr(os, "posix_fadvise"):
-                os.posix_fadvise(f.fileno(), 0, 0, os.POSIX_FADV_DONTNEED)
-
-
-def compute_fingerprint_blocks(
-    fingerprints: np.ndarray, block: int = indexes.FINGERPRINT_BLOCK
-) -> np.ndarray:
-    """Return ``fingerprints[::block]``, the top level of the two-level fingerprint
-    lookup (indexes._TwoLevelSearch).
-
-    Reads the (possibly memory-mapped) array in large sequential chunks: a strided
-    ``fingerprints[::block]`` on a memmap would instead fault in every page one at a
-    time, which takes minutes on a network filesystem.
-    """
-    chunk = block * (1 << 15)  # ~128 MiB of uint64 for the default block size
-    parts = [
-        np.asarray(fingerprints[i : i + chunk])[::block]
-        for i in range(0, len(fingerprints), chunk)
-    ]
-    if not parts:
-        return np.zeros(0, dtype=np.uint64)
-    return np.ascontiguousarray(np.concatenate(parts))
-
-
-def write_fingerprint_blocks(index_dir: str) -> None:
-    """Derive fingerprint_blocks.npy from fingerprints.npy in index_dir.
-
-    Also the way to repair an index directory that lacks the file.
-    """
-    fingerprints = np.load(os.path.join(index_dir, indexes.FINGERPRINTS_FILE), mmap_mode="r")
-    np.save(
-        os.path.join(index_dir, indexes.FINGERPRINT_BLOCKS_FILE),
-        compute_fingerprint_blocks(fingerprints),
-    )
+            _drop_cache(f)
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="Build and merge double fingerprint indexes.")
+    parser = argparse.ArgumentParser(description="Build, merge and finalise forward fingerprint indexes.")
     subparsers = parser.add_subparsers(dest="task", required=True)
 
     index_parser = subparsers.add_parser("index", help="Build an index from a corpus file")
@@ -890,31 +1111,42 @@ if __name__ == "__main__":
     index_parser.add_argument("--length", type=int, default=4, help="k-gram length (default: 4)")
     index_parser.add_argument("--window_size", type=int, default=6, help="Winnowing window size (default: 6)")
     index_parser.add_argument("--stop_after", type=int, default=None, help="Index only this many documents")
-    index_parser.add_argument("--delete_existing", action="store_true", help="Replace an existing index")
-    index_parser.add_argument("--seed", type=int, default=0, help="Seed of the pseudo-random doc ids (default: 0)")
+    index_parser.add_argument("--heads", type=int, default=DEFAULT_K, metavar="K", help=f"Head length (default: {DEFAULT_K})")
 
-    merge_parser = subparsers.add_parser("merge", help="Merge the indexes found in a directory into one")
+    merge_parser = subparsers.add_parser("merge", help="Merge the partial indexes found in a directory into one")
     merge_parser.add_argument("indexes_dir", help="Directory whose subdirectories are the indexes to merge")
     merge_parser.add_argument("output_dir", help="Directory of the merged index")
-    merge_parser.add_argument("--delete_existing", action="store_true", help="Replace an existing index")
+
+    finalise_parser = subparsers.add_parser("finalise", help="Turn a partial index into a final one")
+    finalise_parser.add_argument("partial_dir", help="Directory of the partial index")
+    finalise_parser.add_argument("output_dir", help="Directory of the final index")
 
     for p in (index_parser, merge_parser):
+        p.add_argument("--partial", action="store_true", help="Stop at the partial index (mergeable) instead of finalising it")
+    for p in (index_parser, merge_parser, finalise_parser):
         p.add_argument(
-            "--n_workers", type=int, default=None,
-            help="Number of worker processes (default: the CPUs available to the process)",
+            "--no_fingerprint_hashes", dest="fingerprint_hashes", action="store_false",
+            help="Write the final index without its fingerprint hash table (only needed to look up hashes, "
+            "e.g. to query the index with new text; the clustering does not use it)",
         )
-        p.add_argument(
-            "--max_memory_gb", type=float, default=None,
-            help="Memory budget in GB (default: 80%% of the available memory; set it inside SLURM jobs)",
-        )
+        p.add_argument("--delete_existing", action="store_true", help="Replace an existing index")
+        p.add_argument("--n_workers", type=int, default=None, help="Number of worker processes (default: the CPUs available)")
+        p.add_argument("--max_memory_gb", type=float, default=None, help="Memory budget in GB (default: 80%% of the available memory; set it inside SLURM jobs)")
 
     args = parser.parse_args()
     if args.task == "index":
         build_index(
-            args.corpus_file, args.index_dir, args.length, args.window_size, args.n_workers,
-            args.max_memory_gb, args.stop_after, args.delete_existing, seed=args.seed,
+            args.corpus_file, args.index_dir, args.length, args.window_size, args.n_workers, args.max_memory_gb,
+            args.stop_after, args.delete_existing, partial=args.partial, heads=args.heads,
+            fingerprint_hashes=args.fingerprint_hashes,
+        )
+    elif args.task == "merge":
+        merge_indexes(
+            args.indexes_dir, args.output_dir, args.n_workers, args.max_memory_gb, args.delete_existing,
+            partial=args.partial, fingerprint_hashes=args.fingerprint_hashes,
         )
     else:
-        merge_indexes(
-            args.indexes_dir, args.output_dir, args.n_workers, args.max_memory_gb, args.delete_existing
+        finalise_index(
+            args.partial_dir, args.output_dir, args.n_workers, args.max_memory_gb, args.delete_existing,
+            fingerprint_hashes=args.fingerprint_hashes,
         )

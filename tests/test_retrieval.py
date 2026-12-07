@@ -2,10 +2,14 @@
 
 The small corpus has ten documents of pseudo-words with a controlled amount of
 copying between them (a passage shared by several documents, a full duplicate, a
-reuse between two otherwise unrelated documents).  A query text is resolved the
-way a detector would: winnow it, look its fingerprints up, and walk the inverse
-lists.  The large corpus is random and only there to span many fingerprint blocks
-of the two-level lookup and several shards and merge ranges.
+reuse between two otherwise unrelated documents).  A query text is resolved by
+winnowing it, looking its fingerprints up, and scanning the forward index of every
+document (the brute-force equivalent of posting lists, which the index does not
+store); the document frequencies and posting heads are checked against the same
+brute force.  Both indexes are partial (every fingerprint kept), so that singleton
+fingerprints can be queried; a final index of the small corpus checks what the
+finalisation keeps.  The large corpus is random and only there to span many
+fingerprint blocks of the two-level lookup and several shards and merge ranges.
 """
 
 import json
@@ -16,10 +20,11 @@ import pytest
 
 from deja_lu import winnower
 from deja_lu.index_builder import ShardBuffer, build_index
-from deja_lu.indexes import FINGERPRINT_BLOCK, DiskBasedDoubleIndex
+from deja_lu.indexes import FINGERPRINT_BLOCK, ForwardIndex
 
 LENGTH, WINDOW = 4, 6
 W = winnower.Winnower(length=LENGTH, window_size=WINDOW)
+K_SMALL = 3  # between the 2 copies of "orig" (padding) and the 5 of the passage (truncation)
 
 
 def pseudo_words(rng, n, vocab=3000):
@@ -66,14 +71,24 @@ def write_corpus(path, docs):
     return str(path)
 
 
+def postings(index):
+    """{fingerprint id: sorted doc ids} brute-forced from the forward index."""
+    result = {}
+    for d in range(index.num_documents):
+        for f in np.unique(index.forward(d)["fp"]).tolist():
+            result.setdefault(f, []).append(d)
+    return result
+
+
 def candidates(index, tokens):
     """{doc name: number of the query's distinct fingerprints found in that doc}."""
     fps, _ = W.get_winnowed_fingerprints(" ".join(tokens))
     ids = index.fingerprint_ids(fps)
-    found = np.unique(ids[ids >= 0])
+    found = set(ids[ids >= 0].tolist())
     counts = Counter()
-    for docs in index.inverse_batch(found):
-        counts.update(docs.tolist())
+    for f, docs in postings(index).items():
+        if f in found:
+            counts.update(docs)
     return {index.doc_name(d): n for d, n in counts.items()}
 
 
@@ -82,17 +97,28 @@ def n_query_fingerprints(tokens):
     return len(np.unique(fps))
 
 
+def check_df_and_heads(index, k):
+    """df and heads of every fingerprint against the brute-forced postings."""
+    assert index.K == k
+    lists = postings(index)
+    assert index.num_shared_fingerprints == sum(len(docs) >= 2 for docs in lists.values())
+    for f in range(index.num_fingerprints):
+        docs = lists[f]
+        assert index.df[f] == len(docs), f
+        assert index.heads(f).tolist() == docs[:k], f
+
+
 @pytest.fixture(scope="module")
 def small_dir(tmp_path_factory):
     root = tmp_path_factory.mktemp("small")
     corpus = write_corpus(root / "corpus.jsonl", SMALL_DOCS)
-    build_index(corpus, str(root / "index"), LENGTH, WINDOW, n_workers=1).close()
+    build_index(corpus, str(root / "index"), LENGTH, WINDOW, n_workers=1, heads=K_SMALL, partial=True).close()
     return str(root / "index")
 
 
-@pytest.fixture(params=[1, 2], ids=["serial", "threads"])
-def small(small_dir, request):
-    index = DiskBasedDoubleIndex(small_dir, n_workers=request.param)
+@pytest.fixture(scope="module")
+def small(small_dir):
+    index = ForwardIndex(small_dir)
     yield index
     index.close()
 
@@ -176,10 +202,10 @@ def test_unseen_text_has_no_candidates(small):
     assert candidates(small, fresh) == {}
 
 
-def test_inverse_lists_match_the_reuse_relations(small):
+def test_postings_match_the_reuse_relations(small):
     name_sets = Counter()
-    for f in range(small.num_fingerprints):
-        names = frozenset(small.doc_name(int(d)) for d in small.inverse(f))
+    for f, docs in postings(small).items():
+        names = frozenset(small.doc_name(d) for d in docs)
         name_sets[names] += 1
     passage_set = frozenset(PASSAGE_OFFSETS)
     pair_set = frozenset({"pair-a", "pair-b"})
@@ -195,14 +221,76 @@ def test_inverse_lists_match_the_reuse_relations(small):
         assert ("orig" in names) == ("twin" in names), names
 
 
+def test_df_and_heads_match_the_reuse_relations(small):
+    check_df_and_heads(small, K_SMALL)
+    fps, _ = W.get_winnowed_fingerprints(" ".join(PASSAGE))
+    passage_ids = set(small.fingerprint_ids(fps).tolist()) - {-1}
+    copies = sorted(small.doc_id(name) for name in PASSAGE_OFFSETS)
+    for f in passage_ids:  # five copies: the head is truncated to the K smallest ids
+        assert small.df[f] == len(PASSAGE_OFFSETS)
+        assert small.heads(f).tolist() == copies[:K_SMALL]
+    orig = dict(SMALL_DOCS)["orig"]
+    fps, _ = W.get_winnowed_fingerprints(" ".join(orig[:60]))
+    twins = sorted([small.doc_id("orig"), small.doc_id("twin")])
+    for f in set(small.fingerprint_ids(fps).tolist()) - {-1}:  # two copies: padded
+        assert small.df[f] == 2
+        assert small.heads(f).tolist() == twins
+    for name in UNRELATED:
+        d = small.doc_id(name)
+        for f in np.unique(small.forward(d)["fp"]).tolist():
+            assert small.df[f] == 1
+            assert small.heads(f).tolist() == [d]
+
+
 def test_batch_reads_equal_single_reads(small):
     rng = np.random.default_rng(0)
     doc_ids = rng.integers(0, small.num_documents, size=30).tolist()
     for got, d in zip(small.forward_batch(doc_ids), doc_ids):
         assert got.tolist() == small.forward(d).tolist()
     fp_ids = rng.integers(0, small.num_fingerprints, size=200).tolist()
-    for got, f in zip(small.inverse_batch(fp_ids), fp_ids):
-        assert got.tolist() == small.inverse(f).tolist()
+    for heads, f in zip(small.heads_batch(fp_ids), fp_ids):
+        assert heads.tolist() == small.heads(f).tolist()
+
+
+# --------------------------------------------------------------------------- final
+
+
+@pytest.fixture(scope="module")
+def small_final(tmp_path_factory):
+    root = tmp_path_factory.mktemp("small_final")
+    corpus = write_corpus(root / "corpus.jsonl", SMALL_DOCS)
+    # Several shards and fingerprint ranges, merged into a final index.
+    index = build_index(corpus, str(root / "index"), LENGTH, WINDOW, n_workers=2, max_memory_gb=1e-6, heads=K_SMALL)
+    yield index
+    index.close()
+
+
+def test_final_index_keeps_shared_fingerprints_only(small, small_final):
+    assert small_final.is_final
+    shared = {int(small.fingerprints[f]) for f, docs in postings(small).items() if len(docs) >= 2}
+    assert set(np.asarray(small_final.fingerprints).tolist()) == shared
+    df = np.asarray(small_final.df)
+    assert np.all(df >= 2) and np.all(np.diff(df) >= 0)
+    check_df_and_heads(small_final, K_SMALL)
+    assert small_final.num_entries == sum(
+        int(np.count_nonzero(np.isin(small.fingerprints[small.forward(d)["fp"]], list(shared))))
+        for d in range(small.num_documents)
+    )
+    for name in UNRELATED:
+        assert len(small_final.forward(small_final.doc_id(name))) == 0
+
+
+def test_final_index_queries(small_final):
+    counts = candidates(small_final, PASSAGE)
+    assert set(counts) == set(PASSAGE_OFFSETS)
+    assert all(n == n_query_fingerprints(PASSAGE) for n in counts.values())
+    fps, _ = W.get_winnowed_fingerprints(" ".join(PASSAGE))
+    assert np.all(small_final.df[small_final.fingerprint_ids(fps)] == len(PASSAGE_OFFSETS))
+    # Singletons are not indexed.
+    solo = dict(SMALL_DOCS)["solo-1"]
+    fps, _ = W.get_winnowed_fingerprints(" ".join(solo))
+    assert np.all(small_final.fingerprint_ids(fps) == -1)
+    assert candidates(small_final, solo) == {}
 
 
 # --------------------------------------------------------------------------- large
@@ -221,10 +309,13 @@ def big(tmp_path_factory):
     root = tmp_path_factory.mktemp("big")
     docs = big_docs()
     corpus = write_corpus(root / "corpus.jsonl", docs)
-    # About five shards, merged by two processes into several fingerprint ranges.
+    # About five shards, merged by two processes into several fingerprint ranges;
+    # a partial index, since random documents share nothing (a final one would be empty).
     n_entries = sum(len(W.get_winnowed_fingerprints(" ".join(t))[0]) for _, t in docs)
     per_shard_gb = (n_entries / 5) * ShardBuffer.PEAK_BYTES_PER_ENTRY / 2**30
-    index = build_index(corpus, str(root / "index"), LENGTH, WINDOW, n_workers=2, max_memory_gb=per_shard_gb)
+    index = build_index(
+        corpus, str(root / "index"), LENGTH, WINDOW, n_workers=2, max_memory_gb=per_shard_gb, heads=2, partial=True
+    )
     yield index
     index.close()
 
@@ -251,19 +342,14 @@ def test_big_lookup_of_every_fingerprint(big):
     assert np.all(big.fingerprint_ids(absent) == -1)
 
 
-def test_big_forward_and_inverse_are_consistent(big):
-    seen = np.zeros(big.num_fingerprints, dtype=np.int64)
+def test_big_forward_df_and_heads_are_consistent(big):
     for d in range(big.num_documents):
         entries = big.forward(d)
         assert len(entries) > 0
         assert np.all(np.diff(entries["position"].astype(np.int64)) > 0)
-        fp_ids = np.unique(entries["fp"])
-        seen[fp_ids] += 1
-        for f, docs in zip(fp_ids.tolist(), big.inverse_batch(fp_ids)):
-            assert d in docs.tolist(), (d, f)
-    lengths = np.array([len(big.inverse(f)) for f in range(big.num_fingerprints)])
-    assert lengths.tolist() == seen.tolist()
-    assert lengths.sum() <= big.num_entries
+    check_df_and_heads(big, 2)
+    lists = postings(big)
+    assert sum(len(docs) for docs in lists.values()) <= big.num_entries
 
 
 def test_big_documents_retrieve_themselves(big):
@@ -279,12 +365,8 @@ def test_big_documents_retrieve_themselves(big):
         assert candidates(big, excerpt)[name] == n_query_fingerprints(excerpt)
 
 
-def test_big_index_reopens_with_threads(big):
-    with_threads = DiskBasedDoubleIndex(big.index_dir, n_workers=4)
-    try:
-        ids = np.random.default_rng(3).integers(0, big.num_fingerprints, size=300).tolist()
-        assert [a.tolist() for a in with_threads.inverse_batch(ids)] == [big.inverse(f).tolist() for f in ids]
-        docs = list(range(0, N_BIG, 7))
-        assert [a.tolist() for a in with_threads.forward_batch(docs)] == [big.forward(d).tolist() for d in docs]
-    finally:
-        with_threads.close()
+def test_big_batch_reads_equal_single_reads(big):
+    ids = np.random.default_rng(3).integers(0, big.num_fingerprints, size=300).tolist()
+    assert [h.tolist() for h in big.heads_batch(ids)] == [big.heads(f).tolist() for f in ids]
+    docs = list(range(0, N_BIG, 7))
+    assert [a.tolist() for a in big.forward_batch(docs)] == [big.forward(d).tolist() for d in docs]

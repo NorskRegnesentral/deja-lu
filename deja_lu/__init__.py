@@ -4,6 +4,13 @@
 
     index = deja_lu.build_index("corpus.jsonl.zst", "my_index")
     entries = index.forward(index.doc_id("some-document"))
+    df, heads = index.df[entries["fp"]], index.heads(entries["fp"][0])
+
+    comparator = deja_lu.FingerprintChainComparator(index)
+    p = comparator.compare("some-document", "another-document", min_fragment_length=500)
+
+    deja_lu.run_clustering("my_index", "my_edges")    # text-reuse edges of the corpus
+    edges = deja_lu.read_edges("my_edges")
 """
 
 from importlib import import_module
@@ -13,9 +20,15 @@ from importlib import import_module
 _LAZY_ATTRS = {
     "build_index": ".index_builder",
     "merge_indexes": ".index_builder",
-    "DiskBasedDoubleIndex": ".indexes",
+    "finalise_index": ".index_builder",
+    "ForwardIndex": ".indexes",
+    "NbSharedFingerprintsComparator": ".comparators",
+    "FingerprintChainComparator": ".comparators",
+    "ClusteringParams": ".clustering",
+    "run_clustering": ".clustering",
+    "read_edges": ".clustering",
 }
-_SUBMODULES = ("index_builder", "indexes", "utils", "winnower")
+_SUBMODULES = ("clustering", "comparators", "index_builder", "indexes", "utils", "winnower")
 
 __all__ = [*_LAZY_ATTRS, *_SUBMODULES]
 
