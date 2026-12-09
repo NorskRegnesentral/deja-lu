@@ -9,53 +9,49 @@ What an index holds
   the corpus order (so that "the smallest doc id holding a fingerprint" is not
   biased towards the first documents), depend only on the set of names, and
   need no auxiliary table to look a name up.
-- The **vocabulary**: the 64-bit hash of every fingerprint, sorted.  The
-  *fingerprint id* of a hash is its rank, and forward entries store that id, so
-  any per-fingerprint array is indexed directly.
 - For every fingerprint, its **document frequency** ``df`` (the number of documents
   containing it) and its **posting head**: the ``min(df, K)`` smallest ids of the
   documents containing it.  ``K`` is fixed when the index is built.
+- Optionally, a sorted array of the **fingerprint hashes** (64 bit).  The *fingerprint id* 
+  of a hash is its rank, and forward entries store that id, so any per-fingerprint array 
+  is indexed directly.
 
-Partial and final indexes
--------------------------
-A **partial** index keeps every fingerprint.  It is what the builder produces from a
-corpus file, and several of them can be merged into one (``index_builder.Merger``).
-
-A **final** index is what the clustering reads: a partial index whose fingerprints
-found in a single document have been dropped (``index_builder.Finaliser``), since
-they can never match anything.  It is several times smaller, and it cannot be
-merged further, as a dropped singleton may be shared with the documents of another
-index.  Both kinds have the same files; ``meta.json`` tells them apart.
+``min_df`` (``meta.json``) is the smallest document frequency the index keeps: ``1``
+when every fingerprint of the corpus is there, ``2`` once the singletons have been
+dropped (``index_builder.Finaliser``), which is what the clustering needs.  Dropping
+them is a one-way step: such an index can no longer be merged with others.
 
 Files
 -----
-All arrays are ``.npy`` files, memory-mapped when the index is opened; reads are
-served by the page cache, which the processes of a job share.
+- ``meta.json``: winnower parameters, ``"heads"`` (``K``) and ``"min_df"``
+- ``forward_bounds.npy`` (uint64, ``n_docs + 1``), ``forward_entries.npy`` (uint64,
+  one packed ``(fingerprint id, position)`` per entry): the forward index
+- ``doc_names.npy`` (bytes ``S<W>``, ``n_docs``): the UTF-8 names, NUL-padded
+- ``df.npy`` (uint32, ``n_fps``): the document frequency of every fingerprint id
+- ``heads.npy`` (uint64, ``sum(min(df, K))``): the posting heads, concatenated in id order
+- ``head_blocks.npy`` (uint64, ``n_fps / HEAD_BLOCK + 1``): offsets into ``heads.npy``
+- ``fingerprints.npy`` (uint64, ``n_fps``): the sorted hashes (optional, see below)
+- ``fingerprint_blocks.npy`` (uint64, ``n_fps / FINGERPRINT_BLOCK``): every
+  ``FINGERPRINT_BLOCK``-th hash, the in-RAM top level of the hash lookup
 
-- ``meta.json``: winnower parameters, ``"heads"`` (``K``) and ``"final"``.  Written
-  last: its presence marks a complete index directory.
-- ``fingerprints.npy`` (uint64): the sorted hashes.
-- ``fingerprint_blocks.npy`` (uint64): every ``FINGERPRINT_BLOCK``-th hash, the
-  in-RAM top level of the hash lookup.
-  These two files only serve the hash -> id direction (:meth:`ForwardIndex.fingerprint_ids`,
-  i.e. querying the index with text it has not indexed) and id -> hash; the
-  clustering never needs them, and a final index may omit them
-  (``fingerprint_hashes=False`` when finalising; :attr:`ForwardIndex.has_fingerprint_hashes`).
-  A partial index always has them: merging and finalising rely on the hashes.
-- ``forward_bounds.npy`` (uint64, ``n_docs + 1``) and ``forward_entries.npy``
-  (uint64): the entries of document ``d`` are
-  ``forward_entries[forward_bounds[d]:forward_bounds[d + 1]]``.  An entry packs a
-  fingerprint id (``FP_BITS`` high bits) and a token position (``POSITION_BITS`` low
-  bits) into one word; :func:`unpack_entries` yields the ``FORWARD_DTYPE`` view.
-- ``doc_names.npy`` (fixed-width bytes ``S<W>``, ``W`` the length of the longest
-  name, at most ``MAX_DOC_NAME_BYTES``): the UTF-8 names by doc id, NUL-padded.  As
-  the ids follow the name hashes, name -> id is a binary search over the hashes of
-  the stored names.
-- ``df.npy`` (uint32): the document frequency of every fingerprint id.
-- ``heads.npy`` (uint64): the posting heads, concatenated in id order (no padding).
-- ``head_blocks.npy`` (uint64): the offset in ``heads.npy`` of the head of every
-  ``HEAD_BLOCK``-th fingerprint id, followed by the total; within a block, the
-  offsets follow from the ``df`` of the block.
+``meta.json`` is written last: its presence marks a complete index directory.  
+
+Technical details
+-----
+Arrays are memory-mapped when the index is opened. The entries of document ``d`` are
+``forward_entries[forward_bounds[d]:forward_bounds[d + 1]]``, each packing a
+fingerprint id (``FP_BITS`` high bits) and a token position (``POSITION_BITS`` low
+bits); :func:`unpack_entries` yields the ``FORWARD_DTYPE`` view.  
+
+Since doc ids follow the name hashes, name -> id is a binary search over the stored names.
+
+``head_blocks`` holds the offset of the head of every ``HEAD_BLOCK``-th fingerprint
+id (plus the total); within a block, the offsets follow from ``df``.  
+
+``fingerprints.npy`` and ``fingerprint_blocks.npy`` are only needed to translate
+hashes into ids (:meth:`ForwardIndex.fingerprint_ids`), which merging and
+finalising do but the clustering does not; an index with ``min_df >= 2`` may be
+written without them (``fingerprint_hashes=False``).
 """
 
 import json
@@ -95,42 +91,7 @@ HEADS_FILE = "heads.npy"
 HEAD_BLOCKS_FILE = "head_blocks.npy"
 
 META_HEADS_KEY = "heads"
-META_FINAL_KEY = "final"
-
-
-# ---------------------------------------------------------------------------
-# Packed forward entries
-# ---------------------------------------------------------------------------
-
-
-def pack_entries(fp_ids: np.ndarray, positions: np.ndarray) -> np.ndarray:
-    """Pack fingerprint ids and token positions into ``ENTRY_DTYPE`` words."""
-    fp_ids = np.asarray(fp_ids, dtype=np.uint64)
-    positions = np.asarray(positions, dtype=np.uint64)
-    if len(fp_ids) and (fp_ids.max() > MAX_FP_ID or positions.max() > MAX_POSITION):
-        raise ValueError(f"fingerprint ids must fit {FP_BITS} bits and positions {POSITION_BITS} bits")
-    return (fp_ids << np.uint64(POSITION_BITS)) | positions
-
-
-def unpack_entries(packed: np.ndarray) -> np.ndarray:
-    """``FORWARD_DTYPE`` view ``(fp, position)`` of packed entries."""
-    packed = np.asarray(packed, dtype=np.uint64)
-    out = np.empty(len(packed), dtype=FORWARD_DTYPE)
-    out["fp"] = packed >> np.uint64(POSITION_BITS)
-    out["position"] = packed & np.uint64(MAX_POSITION)
-    return out
-
-
-def entry_fp_ids(packed: np.ndarray) -> np.ndarray:
-    """The fingerprint ids of packed entries."""
-    return np.asarray(packed, dtype=np.uint64) >> np.uint64(POSITION_BITS)
-
-
-def replace_fp_ids(packed: np.ndarray, fp_ids: np.ndarray) -> np.ndarray:
-    """Packed entries with their fingerprint ids replaced, positions kept."""
-    return (np.asarray(fp_ids, dtype=np.uint64) << np.uint64(POSITION_BITS)) | (
-        np.asarray(packed, dtype=np.uint64) & np.uint64(MAX_POSITION)
-    )
+META_MIN_DF_KEY = "min_df"
 
 
 # ---------------------------------------------------------------------------
@@ -149,7 +110,7 @@ class ForwardIndex:
 
     def __init__(self, index_dir: str, df_in_memory: bool = False):
         self.index_dir = index_dir
-        self._meta, self._k, self._final = read_meta(index_dir)
+        self._meta, self._k, self._min_df = read_meta(index_dir)
 
         def load(name):
             return np.load(os.path.join(index_dir, name), mmap_mode="r")
@@ -163,7 +124,7 @@ class ForwardIndex:
         self._head_blocks = np.load(os.path.join(index_dir, HEAD_BLOCKS_FILE))
         n_fps = len(self.df)
 
-        # The hash table is optional in a final index (see the module docstring).
+        # The hash table is optional once the singletons are dropped (see the module docstring).
         self.fingerprints: Optional[np.ndarray] = None
         self._fingerprint_blocks: Optional[np.ndarray] = None
         if os.path.isfile(os.path.join(index_dir, FINGERPRINTS_FILE)):
@@ -171,8 +132,8 @@ class ForwardIndex:
             self._fingerprint_blocks = np.load(os.path.join(index_dir, FINGERPRINT_BLOCKS_FILE))
             if len(self.fingerprints) != n_fps:
                 raise ValueError("df and fingerprints disagree on the number of fingerprints")
-        elif not self._final:
-            raise ValueError(f"{index_dir} is a partial index without {FINGERPRINTS_FILE}")
+        elif self._min_df < 2:
+            raise ValueError(f"{index_dir} keeps every fingerprint (min_df = 1) but has no {FINGERPRINTS_FILE}")
 
         if len(self._forward) != len(self._doc_names):
             raise ValueError("forward index and document names disagree on the number of documents")
@@ -191,9 +152,10 @@ class ForwardIndex:
         return self._k
 
     @property
-    def is_final(self) -> bool:
-        """Whether the singletons were dropped (see the module docstring)."""
-        return self._final
+    def min_df(self) -> int:
+        """Smallest document frequency the index keeps: 1 if it holds every fingerprint
+        of its corpus, 2 if the singletons were dropped (see the module docstring)."""
+        return self._min_df
 
     @property
     def num_documents(self) -> int:
@@ -211,7 +173,7 @@ class ForwardIndex:
     @property
     def num_shared_fingerprints(self) -> int:
         """Number of fingerprints occurring in at least two documents."""
-        return self.num_fingerprints if self._final else int(np.count_nonzero(np.asarray(self.df) >= 2))
+        return self.num_fingerprints if self._min_df >= 2 else int(np.count_nonzero(np.asarray(self.df) >= 2))
 
     # ----------------------------------------------------------------- documents
 
@@ -228,7 +190,7 @@ class ForwardIndex:
     @property
     def has_fingerprint_hashes(self) -> bool:
         """Whether the index holds the hash table (``fingerprints`` and the hash
-        lookup); a final index may have been written without it."""
+        lookup); an index with the singletons dropped may have been written without it."""
         return self.fingerprints is not None
 
     def fingerprint_ids(self, hashes: np.ndarray) -> np.ndarray:
@@ -240,7 +202,7 @@ class ForwardIndex:
         """
         if self.fingerprints is None:
             raise ValueError(
-                f"{self.index_dir} was finalised without its fingerprint hashes (fingerprint_hashes=False): "
+                f"{self.index_dir} was written without its fingerprint hashes (fingerprint_hashes=False): "
                 "hashes cannot be looked up"
             )
         queries = np.asarray(hashes, dtype=np.uint64)
@@ -265,19 +227,9 @@ class ForwardIndex:
         """``(offset, length)`` in ``heads.npy`` of the head of each fingerprint id
         (``num_fingerprints`` is accepted, as the end of the array, length 0)."""
         ids = np.asarray(fp_ids, dtype=np.int64)
-        offsets = np.empty(len(ids), dtype=np.int64)
-        lengths = np.zeros(len(ids), dtype=np.int64)
-        at_end = ids == len(self.df)
-        offsets[at_end] = self._head_blocks[-1]
-        blocks = np.where(at_end, -1, ids // HEAD_BLOCK)
-        for b in np.unique(blocks[~at_end]).tolist():  # one df block per distinct block
-            start = b * HEAD_BLOCK
-            lens = np.minimum(np.asarray(self.df[start : start + HEAD_BLOCK], dtype=np.int64), self._k)
-            cumulative = np.concatenate(([0], np.cumsum(lens)))
-            group = np.flatnonzero(blocks == b)
-            local = ids[group] - start
-            offsets[group] = int(self._head_blocks[b]) + cumulative[local]
-            lengths[group] = lens[local]
+        order = np.argsort(ids, kind="stable")
+        offsets, lengths = np.empty(len(ids), np.int64), np.empty(len(ids), np.int64)
+        offsets[order], lengths[order] = _head_offsets(ids[order], np.asarray(self.df), self._head_blocks, self._k)
         return offsets, lengths
 
     def heads(self, fp_id: int) -> np.ndarray:
@@ -285,16 +237,30 @@ class ForwardIndex:
         (offset,), (length,) = self.head_offsets([fp_id])
         return np.array(self._heads[offset : offset + length])
 
+    def heads_flat(self, fp_ids: Sequence[int], head_length: Optional[int] = None) -> Tuple[np.ndarray, np.ndarray]:
+        """The heads of several fingerprints concatenated in disk order, each cut to
+        its first ``head_length`` entries, with the position in ``fp_ids`` of the
+        fingerprint every entry belongs to: ``(entries, owner)``."""
+        offsets, lengths = self.head_offsets(fp_ids)
+        if head_length is not None:
+            lengths = np.minimum(lengths, head_length)
+        order = np.argsort(offsets, kind="stable")
+        offsets, lengths = offsets[order], lengths[order]
+        owner = np.repeat(order, lengths)
+        # Entry i of the concatenation lies at offsets[o] + (i - start of o's run).
+        starts = np.cumsum(lengths) - lengths
+        where = np.arange(len(owner)) + np.repeat(offsets - starts, lengths)
+        return self._heads[where], owner
+
     def heads_batch(self, fp_ids: Sequence[int]) -> List[np.ndarray]:
         """:meth:`heads` of several fingerprints, read in disk order."""
         ids = np.asarray(fp_ids, dtype=np.int64)
         if not len(ids):
             return []
-        offsets, lengths = self.head_offsets(ids)
-        results: List[Optional[np.ndarray]] = [None] * len(ids)
-        for k in np.argsort(offsets, kind="stable").tolist():
-            results[k] = np.array(self._heads[offsets[k] : offsets[k] + lengths[k]])
-        return results  # type: ignore[return-value]
+        entries, owner = self.heads_flat(ids)
+        order = np.argsort(owner, kind="stable")
+        bounds = np.searchsorted(owner[order], np.arange(1, len(ids)))
+        return np.split(entries[order], bounds)
 
     def head_range(self, lo: int, hi: int) -> np.ndarray:
         """The concatenated heads of the fingerprint ids in ``[lo, hi)`` (a view on the
@@ -337,7 +303,7 @@ class ForwardIndex:
         df: np.ndarray,
         heads: np.ndarray,
         k: int,
-        final: bool = False,
+        min_df: int = 1,
         fingerprint_hashes: bool = True,
     ) -> None:
         """Write prepared arrays as an index directory, validating them and deriving
@@ -346,9 +312,10 @@ class ForwardIndex:
         ``doc_names``, by doc id, must be in doc id order (see :func:`doc_name_order`;
         strings or a fixed-width bytes array).  ``forward_entries`` is a
         ``FORWARD_DTYPE`` array (packed on disk); ``heads`` the flat concatenation of
-        the ``min(df, k)`` head entries of every fingerprint id.  A final index needs
-        ``df >= 2`` throughout, and is the only kind that may leave out the hash table
-        (``fingerprint_hashes=False``; ``fingerprints`` still defines the ids).
+        the ``min(df, k)`` head entries of every fingerprint id.  ``df`` must be at
+        least ``min_df`` throughout, and only an index with ``min_df >= 2`` may leave
+        out the hash table (``fingerprint_hashes=False``; ``fingerprints`` still
+        defines the ids).
         """
         meta = winnower.Winnower.from_metadata(meta).to_metadata()
         doc_names = encode_doc_names(doc_names)
@@ -361,8 +328,10 @@ class ForwardIndex:
         n_docs, n_fps = len(doc_names), len(fingerprints)
         if k < 1:
             raise ValueError("the head length k must be at least 1")
-        if not fingerprint_hashes and not final:
-            raise ValueError("only a final index can leave out its fingerprint hashes")
+        if min_df < 1:
+            raise ValueError("min_df must be at least 1")
+        if not fingerprint_hashes and min_df < 2:
+            raise ValueError("an index keeping every fingerprint (min_df = 1) cannot leave out its fingerprint hashes")
         if n_fps > MAX_FP_ID:
             raise ValueError(f"at most {MAX_FP_ID} fingerprints ({FP_BITS}-bit ids)")
         if n_fps > 1 and not np.all(fingerprints[1:] > fingerprints[:-1]):
@@ -372,7 +341,7 @@ class ForwardIndex:
             raise ValueError("forward_entries refer to a fingerprint id beyond fingerprints")
         if len(df) != n_fps:
             raise ValueError(f"df must have one entry per fingerprint ({n_fps})")
-        check_heads(df, heads, k, n_docs, final)
+        check_heads(df, heads, k, n_docs, min_df)
         packed = pack_entries(forward_entries["fp"], forward_entries["position"])
 
         os.makedirs(index_dir, exist_ok=True)
@@ -389,7 +358,44 @@ class ForwardIndex:
         save(DF_FILE, df)
         save(HEADS_FILE, heads)
         save(HEAD_BLOCKS_FILE, head_blocks(df, k))
-        write_meta(index_dir, meta, k, final)
+        write_meta(index_dir, meta, k, min_df)
+
+
+
+
+# ---------------------------------------------------------------------------
+# Packed forward entries
+# ---------------------------------------------------------------------------
+
+
+def pack_entries(fp_ids: np.ndarray, positions: np.ndarray) -> np.ndarray:
+    """Pack fingerprint ids and token positions into ``ENTRY_DTYPE`` words."""
+    fp_ids = np.asarray(fp_ids, dtype=np.uint64)
+    positions = np.asarray(positions, dtype=np.uint64)
+    if len(fp_ids) and (fp_ids.max() > MAX_FP_ID or positions.max() > MAX_POSITION):
+        raise ValueError(f"fingerprint ids must fit {FP_BITS} bits and positions {POSITION_BITS} bits")
+    return (fp_ids << np.uint64(POSITION_BITS)) | positions
+
+
+def unpack_entries(packed: np.ndarray) -> np.ndarray:
+    """``FORWARD_DTYPE`` view ``(fp, position)`` of packed entries."""
+    packed = np.asarray(packed, dtype=np.uint64)
+    out = np.empty(len(packed), dtype=FORWARD_DTYPE)
+    out["fp"] = packed >> np.uint64(POSITION_BITS)
+    out["position"] = packed & np.uint64(MAX_POSITION)
+    return out
+
+
+def entry_fp_ids(packed: np.ndarray) -> np.ndarray:
+    """The fingerprint ids of packed entries."""
+    return np.asarray(packed, dtype=np.uint64) >> np.uint64(POSITION_BITS)
+
+
+def replace_fp_ids(packed: np.ndarray, fp_ids: np.ndarray) -> np.ndarray:
+    """Packed entries with their fingerprint ids replaced, positions kept."""
+    return (np.asarray(fp_ids, dtype=np.uint64) << np.uint64(POSITION_BITS)) | (
+        np.asarray(packed, dtype=np.uint64) & np.uint64(MAX_POSITION)
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -397,19 +403,19 @@ class ForwardIndex:
 # ---------------------------------------------------------------------------
 
 
-def write_meta(index_dir: str, meta: dict, k: int, final: bool) -> None:
+def write_meta(index_dir: str, meta: dict, k: int, min_df: int) -> None:
     """Write ``meta.json`` (last: its presence marks a complete index directory)."""
     with open(os.path.join(index_dir, META_FILE), "w", encoding="utf-8") as f:
-        json.dump({**meta, META_HEADS_KEY: int(k), META_FINAL_KEY: bool(final)}, f)
+        json.dump({**meta, META_HEADS_KEY: int(k), META_MIN_DF_KEY: int(min_df)}, f)
 
 
-def read_meta(index_dir: str) -> Tuple[dict, int, bool]:
-    """``(winnower metadata, K, final)`` of an index directory."""
+def read_meta(index_dir: str) -> Tuple[dict, int, int]:
+    """``(winnower metadata, K, min_df)`` of an index directory."""
     with open(os.path.join(index_dir, META_FILE), "r", encoding="utf-8") as f:
         meta = json.load(f)
-    if META_HEADS_KEY not in meta:
+    if META_HEADS_KEY not in meta or META_MIN_DF_KEY not in meta:
         raise ValueError(f"{index_dir} is an index of an older format: rebuild it")
-    return winnower.Winnower.from_metadata(meta).to_metadata(), int(meta[META_HEADS_KEY]), bool(meta.get(META_FINAL_KEY, False))
+    return winnower.Winnower.from_metadata(meta).to_metadata(), int(meta[META_HEADS_KEY]), int(meta[META_MIN_DF_KEY])
 
 
 def head_lengths(df: np.ndarray, k: int) -> np.ndarray:
@@ -434,12 +440,40 @@ def head_blocks(df: np.ndarray, k: int) -> np.ndarray:
     return blocks
 
 
-def check_heads(df: np.ndarray, heads: np.ndarray, k: int, n_docs: int, final: bool = False) -> None:
+@njit(cache=True, nogil=True)
+def _head_offsets(ids: np.ndarray, df: np.ndarray, blocks: np.ndarray, k: int) -> Tuple[np.ndarray, np.ndarray]:
+    """``(offset, length)`` of the heads of *increasing* fingerprint ids (see
+    :meth:`ForwardIndex.head_offsets`): one pass over ``df``, resuming the running
+    sum of head lengths from the start of each id's block."""
+    n = len(ids)
+    offsets = np.empty(n, np.int64)
+    lengths = np.zeros(n, np.int64)
+    block = -1
+    offset = np.int64(0)  # offset of the head of fingerprint `summed`
+    summed = 0
+    for i in range(n):
+        fid = ids[i]
+        if fid == len(df):
+            offsets[i] = blocks[-1]
+            continue
+        if fid // HEAD_BLOCK != block:
+            block = fid // HEAD_BLOCK
+            summed = block * HEAD_BLOCK
+            offset = np.int64(blocks[block])
+        while summed < fid:
+            offset += min(np.int64(df[summed]), k)
+            summed += 1
+        offsets[i] = offset
+        lengths[i] = min(np.int64(df[fid]), k)
+    return offsets, lengths
+
+
+def check_heads(df: np.ndarray, heads: np.ndarray, k: int, n_docs: int, min_df: int = 1) -> None:
     """Validate flat ``heads`` against ``df``: ``sum(min(df, k))`` entries, each head
-    increasing and below ``n_docs``; ``df`` between 1 (2 if final) and ``n_docs``."""
+    increasing and below ``n_docs``; ``df`` between ``min_df`` and ``n_docs``."""
     df = np.asarray(df)
-    if len(df) and (df.min() < (2 if final else 1) or df.max() > n_docs):
-        raise ValueError(f"df must lie between {2 if final else 1} and the number of documents")
+    if len(df) and (df.min() < min_df or df.max() > n_docs):
+        raise ValueError(f"df must lie between {min_df} and the number of documents")
     lens = head_lengths(df, k)
     if len(heads) != lens.sum():
         raise ValueError(f"heads must hold sum(min(df, k)) = {lens.sum()} entries, got {len(heads)}")

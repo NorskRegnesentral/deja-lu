@@ -116,7 +116,7 @@ def _final_arrays(seed=0):
         df=df.astype(np.uint32),
         heads=_flat_heads(postings, K_FINAL),
         k=K_FINAL,
-        final=True,
+        min_df=2,
     )
     return arrays, postings
 
@@ -158,7 +158,7 @@ def final(final_dir):
 
 
 def test_counts_and_metadata(index):
-    assert not index.is_final
+    assert index.min_df == 1
     assert index.K == K
     assert index.num_documents == 3
     assert index.num_fingerprints == 4  # H[3] is not in any document
@@ -271,10 +271,11 @@ def test_longer_heads(tmp_path):
 
 def test_older_format_is_rejected(tmp_path):
     ForwardIndex.save(str(tmp_path), **_arrays())
-    with open(tmp_path / META_FILE, "w", encoding="utf-8") as f:
-        json.dump(winnower.Winnower().to_metadata(), f)  # no head length
-    with pytest.raises(ValueError, match="older format"):
-        ForwardIndex(str(tmp_path))
+    for stale in ({}, {"heads": K}, {"heads": K, "final": False}):  # no head length, no min_df
+        with open(tmp_path / META_FILE, "w", encoding="utf-8") as f:
+            json.dump({**winnower.Winnower().to_metadata(), **stale}, f)
+        with pytest.raises(ValueError, match="older format"):
+            ForwardIndex(str(tmp_path))
 
 
 # ------------------------------------------------------------------- final index
@@ -282,7 +283,7 @@ def test_older_format_is_rejected(tmp_path):
 
 def test_final_layout(final, final_data):
     arrays, _ = final_data
-    assert final.is_final
+    assert final.min_df == 2
     assert final.K == K_FINAL
     assert final.num_fingerprints == final.num_shared_fingerprints == N_FINAL
     assert final.num_documents == N_FINAL_DOCS
@@ -309,6 +310,12 @@ def test_final_heads(final, final_data):
     ids = np.concatenate([rng.permutation(N_FINAL)[:300], [0, HEAD_BLOCK - 1, HEAD_BLOCK, HEAD_BLOCK + 1, N_FINAL - 1, 7, 7]])
     batch = final.heads_batch(ids)
     assert [h.tolist() for h in batch] == [postings[f][:K_FINAL] for f in ids]
+    for head_length in (None, 2):
+        entries, owner = final.heads_flat(ids, head_length)
+        assert sorted(zip(owner.tolist(), entries.tolist())) == [
+            (k, d) for k, f in enumerate(ids) for d in postings[f][:K_FINAL][:head_length]
+        ]
+    assert [a.tolist() for a in final.heads_flat([])] == [[], []]
     lo, hi = HEAD_BLOCK - 10, 2 * HEAD_BLOCK + 10
     assert final.head_range(lo, hi).tolist() == [d for f in range(lo, hi) for d in postings[f][:K_FINAL]]
     offsets, lengths = final.head_offsets([0, N_FINAL])
@@ -376,7 +383,7 @@ def test_final_index_without_fingerprint_hashes(tmp_path, final_data, final):
     with ForwardIndex(str(path)) as index:
         assert final.has_fingerprint_hashes and not index.has_fingerprint_hashes
         assert index.fingerprints is None
-        assert index.is_final and index.num_fingerprints == N_FINAL
+        assert index.min_df == 2 and index.num_fingerprints == N_FINAL
         # Everything addressed by id still works.
         assert index.df.tolist() == arrays["df"].tolist()
         assert index.heads(3).tolist() == postings[3][:K_FINAL]
@@ -385,10 +392,12 @@ def test_final_index_without_fingerprint_hashes(tmp_path, final_data, final):
             index.fingerprint_ids(arrays["fingerprints"][:5])
 
 
-def test_only_a_final_index_may_omit_the_hashes(tmp_path, index_dir):
-    with pytest.raises(ValueError, match="final"):
+def test_only_an_index_without_singletons_may_omit_the_hashes(tmp_path, index_dir):
+    with pytest.raises(ValueError, match="min_df = 1"):
         ForwardIndex.save(str(tmp_path / "partial"), **_arrays(), fingerprint_hashes=False)
-    # A partial index missing the file is broken, not hash-less.
+    with pytest.raises(ValueError, match="min_df"):
+        ForwardIndex.save(str(tmp_path / "zero"), **_arrays(), min_df=0)
+    # An index keeping every fingerprint but missing the file is broken, not hash-less.
     shutil.copytree(index_dir, tmp_path / "broken")
     os.remove(tmp_path / "broken" / FINGERPRINTS_FILE)
     with pytest.raises(ValueError, match=FINGERPRINTS_FILE):

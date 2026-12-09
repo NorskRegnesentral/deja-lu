@@ -363,12 +363,15 @@ class FingerprintChainComparator(_BaseComparator):
     def chains_of_prepared(self, doc1: Prepared, doc2: Prepared, min_weight: float) -> np.ndarray:
         """Chains of weight at least ``min_weight`` (see :meth:`min_score`) of two
         documents prepared with :meth:`prepare`, ordered by position in the first."""
-        return self._filter_chains(self._summaries(doc1, doc2), min_weight)
+        # Unweighted, a chain cannot outweigh the distinct fingerprints the documents share.
+        min_shared = 0.0 if self.weighting is not None else min_weight
+        return self._filter_chains(self._summaries(doc1, doc2, min_shared), min_weight)
 
-    def _summaries(self, doc1: Prepared, doc2: Prepared) -> np.ndarray:
+    def _summaries(self, doc1: Prepared, doc2: Prepared, min_shared: float = 0.0) -> np.ndarray:
         """Every cluster of shared fingerprints of two prepared documents, as a
-        ``CHAIN_DTYPE`` array (unfiltered, in order of first appearance)."""
-        fp, p1, p2 = shared_pairs(doc1[0], doc1[1], doc2[0], doc2[1])
+        ``CHAIN_DTYPE`` array (unfiltered, in order of first appearance); none if
+        they share fewer than ``min_shared`` distinct fingerprints."""
+        fp, p1, p2 = shared_pairs(doc1[0], doc1[1], doc2[0], doc2[1], min_shared)
         if not len(fp):
             return np.empty(0, dtype=CHAIN_DTYPE)
         labels = cluster_rectangle(
@@ -437,10 +440,8 @@ class RarityWeighting:
         """Document frequencies of up to n_chunks * chunk_size fingerprints, read as
         evenly spaced contiguous chunks of the (possibly memory-mapped) array.
 
-        In a partial index the fingerprints are stored in hash order, which is
-        unrelated to their frequency, so the chunks form a random sample; in a final
-        index they are stored by increasing frequency, so the chunks form a
-        systematic sample of the sorted array.  Either way the moments are estimated
+        The fingerprints are stored in hash order, which is unrelated to their
+        frequency, so the chunks form a random sample, and the moments are estimated
         at a tiny fraction of the I/O of a full pass over a multi-GB array.
         """
         n = len(df)
@@ -482,17 +483,20 @@ def shared_fingerprints(fp1: np.ndarray, fp2: np.ndarray) -> np.ndarray:
 
 @njit(cache=True, nogil=True)
 def shared_pairs(
-    fp1: np.ndarray, pos1: np.ndarray, fp2: np.ndarray, pos2: np.ndarray
+    fp1: np.ndarray, pos1: np.ndarray, fp2: np.ndarray, pos2: np.ndarray, min_shared: float = 0.0
 ) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Inner join on the fingerprint id of two ``(fp, pos)`` lists sorted by ``fp``.
 
     Returns aligned arrays ``(fp, p1, p2)`` with one row per pair of occurrences
     of a shared fingerprint (a fingerprint met ``a`` times in one document and
     ``b`` times in the other yields ``a * b`` rows).  Positions are int64.
+    Empty arrays if fewer than ``min_shared`` distinct fingerprints are shared,
+    which the counting pass tells before any row is built.
     """
     n1, n2 = len(fp1), len(fp2)
     # First pass counts the pairs so that the outputs are allocated once.
     total = 0
+    n_shared = 0
     i = j = 0
     while i < n1 and j < n2:
         a, b = fp1[i], fp2[j]
@@ -507,9 +511,14 @@ def shared_pairs(
             while j < n2 and fp2[j] == a:
                 j += 1
             total += (i - i0) * (j - j0)
+            n_shared += 1
+    if n_shared < min_shared:
+        total = 0
     fp = np.empty(total, fp1.dtype)
     p1 = np.empty(total, np.int64)
     p2 = np.empty(total, np.int64)
+    if total == 0:
+        return fp, p1, p2
     k = 0
     i = j = 0
     while i < n1 and j < n2:

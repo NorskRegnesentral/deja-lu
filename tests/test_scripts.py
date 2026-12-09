@@ -15,6 +15,7 @@ from deja_lu.index_builder import build_index
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "olivia"))
 import scripts  # noqa: E402
 
+K = 3  # head length of the test indexes
 ARRAY_VARS = ("SLURM_ARRAY_TASK_ID", "SLURM_ARRAY_TASK_MIN", "SLURM_ARRAY_TASK_MAX", "SLURM_ARRAY_TASK_COUNT")
 
 
@@ -47,6 +48,11 @@ def test_parse_overrides():
     }
 
 
+def test_index_dir_names_the_parameter_triplet():
+    assert scripts._index_dir("/data/hplt/5_2.ab.jsonl.zst", 5, 6, 16) == "/data/hplt/partialindex(5,6,16)_5_2.ab"
+    assert scripts._index_dir("/data/hplt/5_2.ab.jsonl", 4, 8, 3, stop_after=100) == "/data/hplt/partialindex(4,8,3)_5_2.ab-first100"
+
+
 @pytest.fixture
 def work_path(tmp_path, monkeypatch):
     """A WORK_PATH with a corpus subdir 'small' holding one complete final index."""
@@ -54,39 +60,39 @@ def work_path(tmp_path, monkeypatch):
     corpus_dir = tmp_path / "small"
     corpus_dir.mkdir()
     corpus = write_corpus(corpus_dir / "corpus.jsonl", SMALL_DOCS)
-    build_index(corpus, str(corpus_dir / f"partialindex({LENGTH},{WINDOW})_corpus"), LENGTH, WINDOW, n_workers=1, heads=3).close()
+    build_index(corpus, str(corpus_dir / f"partialindex({LENGTH},{WINDOW},{K})_corpus"), LENGTH, WINDOW, n_workers=1, nb_heads=K).close()
     return tmp_path
 
 
 def test_cluster_index(work_path, no_array):
     corpus_dir = work_path / "small"
     with pytest.raises(ValueError, match="No index"):
-        scripts.cluster_index("small", length=LENGTH + 1, window_size=WINDOW, n_workers=1)
+        scripts.cluster_index("small", length=LENGTH + 1, window_size=WINDOW, n_workers=1, nb_heads=K)
 
     # A single complete index built by index_file() stands in for finalindex.
-    scripts.cluster_index("small", LENGTH, WINDOW, n_workers=1, min_fragment_length=120.0, omega=3, range_size=3)
-    out = corpus_dir / f"clustering({LENGTH},{WINDOW})"
+    scripts.cluster_index("small", LENGTH, WINDOW, n_workers=1, nb_heads=K, min_fragment_length=120.0, omega=3, range_size=3)
+    out = corpus_dir / f"clustering({LENGTH},{WINDOW},{K})"
     params = clustering.read_params(str(out))
     assert (params.min_fragment_length, params.omega, params.range_size) == (120.0, 3, 3)
     assert len(clustering.completed_ranges(str(out))) == -(-len(SMALL_DOCS) // 3)
 
     # finalindex, once there, takes precedence over the per-file indexes.
-    full = corpus_dir / f"finalindex({LENGTH},{WINDOW})"
-    (corpus_dir / f"partialindex({LENGTH},{WINDOW})_corpus").rename(full)
-    assert scripts._final_index_dir("small", LENGTH, WINDOW) == str(full)
+    full = corpus_dir / f"finalindex({LENGTH},{WINDOW},{K})"
+    (corpus_dir / f"partialindex({LENGTH},{WINDOW},{K})_corpus").rename(full)
+    assert scripts._final_index_dir("small", LENGTH, WINDOW, K) == str(full)
 
-    # A partial index is not enough for the clustering.
+    # An index keeping every fingerprint is not enough for the clustering.
     corpus = write_corpus(work_path / "small" / "again.jsonl", SMALL_DOCS)
-    build_index(corpus, str(full), LENGTH, WINDOW, n_workers=1, heads=3, partial=True, delete_existing=True).close()
-    with pytest.raises(ValueError, match="partial"):
-        scripts.cluster_index("small", LENGTH, WINDOW, n_workers=1)
+    build_index(corpus, str(full), LENGTH, WINDOW, n_workers=1, nb_heads=K, compact_index=False, delete_existing=True).close()
+    with pytest.raises(ValueError, match="min_df = 1"):
+        scripts.cluster_index("small", LENGTH, WINDOW, n_workers=1, nb_heads=K)
 
     with pytest.raises(TypeError):  # unknown parameter
-        scripts.cluster_index("small", LENGTH, WINDOW, n_workers=1, min_vote=3)
+        scripts.cluster_index("small", LENGTH, WINDOW, n_workers=1, nb_heads=K, min_vote=3)
 
 
 def test_cluster_index_fresh_refused_in_array(work_path, monkeypatch):
     set_array(monkeypatch, task=0, lo=0, hi=1)
     with pytest.raises(ValueError, match="fresh"):
-        scripts.cluster_index("small", LENGTH, WINDOW, n_workers=1, fresh=True)
-    assert not (work_path / "small" / f"clustering({LENGTH},{WINDOW})").exists()
+        scripts.cluster_index("small", LENGTH, WINDOW, n_workers=1, nb_heads=K, fresh=True)
+    assert not (work_path / "small" / f"clustering({LENGTH},{WINDOW},{K})").exists()

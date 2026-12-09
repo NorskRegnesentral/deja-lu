@@ -50,6 +50,8 @@ def expected_forward(docs):
     for doc_id, text in docs:
         fps, positions = w.get_winnowed_fingerprints(text)
         result[doc_id] = list(zip(fps.tolist(), positions.tolist()))
+    return result
+
 
 def expected_postings(forward):
     """{hash: sorted list of names} derived from the forward dictionary."""
@@ -70,7 +72,7 @@ def dump(index):
     fps = np.asarray(index.fingerprints)
     assert len(np.unique(fps)) == len(fps), "fingerprints must be unique"
     assert np.all(fps[1:] > fps[:-1]), "fingerprints must be sorted"
-    if index.is_final:
+    if index.min_df >= 2:
         assert np.all(np.asarray(index.df) >= 2), "a final index holds shared fingerprints only"
     forward = {}
     for d in range(index.num_documents):
@@ -87,7 +89,7 @@ def check(index, docs):
     """The forward index against the Winnower: every entry of a partial index, the
     entries of shared fingerprints of a final one."""
     forward = expected_forward(docs)
-    if index.is_final:
+    if index.min_df >= 2:
         shared = shared_hashes(docs)
         forward = {name: [e for e in entries if e[0] in shared] for name, entries in forward.items()}
     assert dump(index) == forward
@@ -111,7 +113,7 @@ def check_df_and_heads(index, docs, k, truncated=True):
         n_multi += len(doc_ids) >= 2
     assert index.num_shared_fingerprints == n_multi
     assert n_multi == len(shared_hashes(docs))
-    assert index.num_fingerprints == (n_multi if index.is_final else len(postings))
+    assert index.num_fingerprints == (n_multi if index.min_df >= 2 else len(postings))
     assert any(index.df[f] > k for f in range(index.num_fingerprints)) == truncated
     batch = index.heads_batch(range(index.num_fingerprints))
     assert [h.tolist() for h in batch] == [index.heads(f).tolist() for f in range(index.num_fingerprints)]
@@ -120,7 +122,7 @@ def check_df_and_heads(index, docs, k, truncated=True):
     found = index.fingerprint_ids(hashes)
     assert all(index.fingerprints[i] == h for i, h in zip(found.tolist(), hashes.tolist()) if i >= 0)
     assert {int(h) for h, i in zip(hashes.tolist(), found.tolist()) if i < 0} == (
-        set(postings) - shared_hashes(docs) if index.is_final else set()
+        set(postings) - shared_hashes(docs) if index.min_df >= 2 else set()
     )
 
 
@@ -132,12 +134,12 @@ def corpus(tmp_path_factory):
 
 def test_build_index(corpus, tmp_path):
     index = build_index(corpus, str(tmp_path / "index"), LENGTH, WINDOW, n_workers=1)
-    assert index.is_final  # final by default
-    assert index.K == index_builder.DEFAULT_K
+    assert index.min_df == 2  # final by default
+    assert index.K == 16
     assert index.num_documents == len(DOCS)
     assert index.get_metadata() == winnower.Winnower(length=LENGTH, window_size=WINDOW).to_metadata()
     check(index, DOCS)
-    check_df_and_heads(index, DOCS, index_builder.DEFAULT_K, truncated=False)
+    check_df_and_heads(index, DOCS, 16, truncated=False)
     assert not os.path.exists(tmp_path / "index" / "shards")
     names = names_by_id(index)
     index.close()
@@ -158,8 +160,8 @@ def test_build_index(corpus, tmp_path):
     other.close()
 
     # A partial index keeps every fingerprint, with the same df and heads.
-    partial = build_index(corpus, str(tmp_path / "partial"), LENGTH, WINDOW, n_workers=1, partial=True, heads=2)
-    assert not partial.is_final
+    partial = build_index(corpus, str(tmp_path / "partial"), LENGTH, WINDOW, n_workers=1, compact_index=False, nb_heads=2)
+    assert partial.min_df == 1
     assert names_by_id(partial) == names
     check(partial, DOCS)
     check_df_and_heads(partial, DOCS, 2)
@@ -170,19 +172,19 @@ def test_shards_and_merge(corpus, tmp_path):
     # A tiny memory budget forces a shard every dozen entries or so, and the merge
     # into several fingerprint and doc ranges.
     tiny = 1e-6
-    shards = Indexer(LENGTH, WINDOW, n_workers=1, max_memory_gb=tiny, heads=2).index_file(corpus, str(tmp_path / "shards"))
+    shards = Indexer(LENGTH, WINDOW, n_workers=1, max_memory_gb=tiny, nb_heads=2).index_file(corpus, str(tmp_path / "shards"))
     assert len(shards) > 2
     shard_names = []
     for shard in shards:
         with_shard = ForwardIndex(shard)  # every shard is a valid partial index
-        assert not with_shard.is_final and with_shard.K == 2
+        assert with_shard.min_df == 1 and with_shard.K == 2
         shard_docs = [doc for doc in DOCS if doc[0] in set(names_by_id(with_shard))]
         check(with_shard, shard_docs)
         shard_names.append(set(names_by_id(with_shard)))
         with_shard.close()
 
-    index = merge_indexes(str(tmp_path / "shards"), str(tmp_path / "merged"), n_workers=2, max_memory_gb=tiny, partial=True)
-    assert not index.is_final
+    index = merge_indexes(str(tmp_path / "shards"), str(tmp_path / "merged"), n_workers=2, max_memory_gb=tiny, compact_index=False)
+    assert index.min_df == 1
     check(index, DOCS)
     check_df_and_heads(index, DOCS, 2)
     assert not os.path.exists(tmp_path / "merged" / "_parts")
@@ -194,13 +196,13 @@ def test_shards_and_merge(corpus, tmp_path):
     assert any(hi > spans[k + 1][0] for k, (_, hi) in enumerate(spans[:-1]))
     merged_names = names_by_id(index)
     # The same documents get the same ids whether built in one go or merged.
-    whole = build_index(corpus, str(tmp_path / "whole"), LENGTH, WINDOW, n_workers=1, partial=True, heads=2)
+    whole = build_index(corpus, str(tmp_path / "whole"), LENGTH, WINDOW, n_workers=1, compact_index=False, nb_heads=2)
     assert names_by_id(whole) == merged_names
     whole.close()
     index.close()
 
     final = merge_indexes(str(tmp_path / "shards"), str(tmp_path / "final"), n_workers=2, max_memory_gb=tiny)
-    assert final.is_final
+    assert final.min_df == 2
     assert not os.path.exists(tmp_path / "final" / "partial") and not os.path.exists(tmp_path / "final" / "_parts")
     assert names_by_id(final) == merged_names
     check(final, DOCS)
@@ -213,24 +215,24 @@ def test_merge_of_two_halves_equals_whole(tmp_path):
     parts = []
     for k, docs in enumerate((DOCS[:half], DOCS[half:])):
         corpus = write_corpus(tmp_path / f"part{k}.jsonl", docs)
-        build_index(corpus, str(tmp_path / f"index{k}"), LENGTH, WINDOW, n_workers=1, partial=True, heads=2).close()
+        build_index(corpus, str(tmp_path / f"index{k}"), LENGTH, WINDOW, n_workers=1, compact_index=False, nb_heads=2).close()
         parts.append(str(tmp_path / f"index{k}"))
 
     merged = merge_indexes(parts, str(tmp_path / "merged"), n_workers=1)
-    assert merged.is_final
+    assert merged.min_df == 2
     check(merged, DOCS)
     check_df_and_heads(merged, DOCS, 2)
     merged.close()
 
     # A partial merge can be merged again (the ids are renumbered); a final one cannot.
-    partial = merge_indexes(parts, str(tmp_path / "partial"), n_workers=1, partial=True)
+    partial = merge_indexes(parts, str(tmp_path / "partial"), n_workers=1, compact_index=False)
     check(partial, DOCS)
     check_df_and_heads(partial, DOCS, 2)
     partial.close()
     again = merge_indexes([str(tmp_path / "partial"), parts[0]], str(tmp_path / "again"), n_workers=1)
     assert again.num_documents == len(DOCS) + half
     again.close()
-    with pytest.raises(ValueError, match="final"):
+    with pytest.raises(ValueError, match="cannot be merged"):
         merge_indexes([str(tmp_path / "merged"), parts[0]], str(tmp_path / "bad"), n_workers=1)
 
 
@@ -247,11 +249,11 @@ def test_singletons_shared_across_inputs_survive(tmp_path):
     parts = []
     for k, docs in enumerate((a, b)):
         corpus = write_corpus(tmp_path / f"part{k}.jsonl", docs)
-        build_index(corpus, str(tmp_path / f"index{k}"), LENGTH, WINDOW, n_workers=1, partial=True).close()
+        build_index(corpus, str(tmp_path / f"index{k}"), LENGTH, WINDOW, n_workers=1, compact_index=False).close()
         parts.append(str(tmp_path / f"index{k}"))
     merged = merge_indexes(parts, str(tmp_path / "merged"), n_workers=2, max_memory_gb=1e-6)
     check(merged, a + b)
-    check_df_and_heads(merged, a + b, index_builder.DEFAULT_K, truncated=False)
+    check_df_and_heads(merged, a + b, 16, truncated=False)
     assert np.all(merged.fingerprint_ids(np.array(across, dtype=np.uint64)) >= 0)
     assert merged.num_fingerprints < len(postings)
     merged.close()
@@ -259,9 +261,9 @@ def test_singletons_shared_across_inputs_survive(tmp_path):
 
 def test_merge_rejects_incompatible_inputs(tmp_path):
     corpus = write_corpus(tmp_path / "c.jsonl", DOCS[:4])
-    build_index(corpus, str(tmp_path / "a"), LENGTH, WINDOW, n_workers=1, partial=True).close()
-    build_index(corpus, str(tmp_path / "b"), LENGTH + 1, WINDOW, n_workers=1, partial=True).close()
-    build_index(corpus, str(tmp_path / "k"), LENGTH, WINDOW, n_workers=1, partial=True, heads=3).close()
+    build_index(corpus, str(tmp_path / "a"), LENGTH, WINDOW, n_workers=1, compact_index=False).close()
+    build_index(corpus, str(tmp_path / "b"), LENGTH + 1, WINDOW, n_workers=1, compact_index=False).close()
+    build_index(corpus, str(tmp_path / "k"), LENGTH, WINDOW, n_workers=1, compact_index=False, nb_heads=3).close()
     with pytest.raises(ValueError):
         merge_indexes([str(tmp_path / "a"), str(tmp_path / "b")], str(tmp_path / "out"), n_workers=1)
     with pytest.raises(ValueError, match="Head length"):
@@ -356,8 +358,8 @@ def test_shard_buffer_growth_and_duplicates(tmp_path, monkeypatch):
 def test_corpus_without_fingerprints(tmp_path):
     docs = [("short-0", "too short"), ("short-1", "also far too short"), ("short-2", "x")]
     corpus = write_corpus(tmp_path / "short.jsonl", docs)
-    for partial in (False, True):
-        index = build_index(corpus, str(tmp_path / f"index{partial}"), LENGTH, WINDOW, n_workers=1, heads=2, partial=partial)
+    for compact in (False, True):
+        index = build_index(corpus, str(tmp_path / f"index{compact}"), LENGTH, WINDOW, n_workers=1, nb_heads=2, compact_index=compact)
         assert index.num_documents == 3
         assert index.num_fingerprints == 0
         assert index.num_entries == 0
@@ -374,23 +376,23 @@ def test_final_index_without_shared_fingerprints(tmp_path):
     assert not shared_hashes(docs)
     corpus = write_corpus(tmp_path / "c.jsonl", docs)
     index = build_index(corpus, str(tmp_path / "index"), LENGTH, WINDOW, n_workers=1)
-    assert index.is_final and index.num_fingerprints == 0 and index.num_entries == 0
+    assert index.min_df == 2 and index.num_fingerprints == 0 and index.num_entries == 0
     assert index.num_documents == 2
     check(index, docs)
     index.close()
 
 
 def test_finalise_index_equals_a_final_build(corpus, tmp_path):
-    partial = build_index(corpus, str(tmp_path / "partial"), LENGTH, WINDOW, n_workers=1, partial=True, heads=2)
-    assert not partial.is_final
+    partial = build_index(corpus, str(tmp_path / "partial"), LENGTH, WINDOW, n_workers=1, compact_index=False, nb_heads=2)
+    assert partial.min_df == 1
     partial.close()
     # Several id chunks and doc ranges.
     final = finalise_index(str(tmp_path / "partial"), str(tmp_path / "final"), n_workers=2, max_memory_gb=1e-6)
-    assert final.is_final
+    assert final.min_df == 2
     check(final, DOCS)
     check_df_and_heads(final, DOCS, 2)
     assert not os.path.exists(tmp_path / "final" / "_parts")
-    built = build_index(corpus, str(tmp_path / "built"), LENGTH, WINDOW, n_workers=1, heads=2)
+    built = build_index(corpus, str(tmp_path / "built"), LENGTH, WINDOW, n_workers=1, nb_heads=2)
     assert names_by_id(final) == names_by_id(built)
     assert dump(final) == dump(built)
     assert final.df.tolist() == built.df.tolist()
@@ -403,12 +405,12 @@ def test_finalise_index_equals_a_final_build(corpus, tmp_path):
 
 
 def test_finalise_without_fingerprint_hashes(corpus, tmp_path):
-    build_index(corpus, str(tmp_path / "partial"), LENGTH, WINDOW, n_workers=1, partial=True, heads=2).close()
+    build_index(corpus, str(tmp_path / "partial"), LENGTH, WINDOW, n_workers=1, compact_index=False, nb_heads=2).close()
     with_hashes = finalise_index(str(tmp_path / "partial"), str(tmp_path / "final"), n_workers=2, max_memory_gb=1e-6)
     without = finalise_index(
         str(tmp_path / "partial"), str(tmp_path / "bare"), n_workers=2, max_memory_gb=1e-6, fingerprint_hashes=False
     )
-    assert without.is_final and not without.has_fingerprint_hashes
+    assert without.min_df == 2 and not without.has_fingerprint_hashes
     assert not os.path.exists(tmp_path / "bare" / "fingerprints.npy")
     assert not os.path.exists(tmp_path / "bare" / "fingerprint_blocks.npy")
     # The ids, and everything addressed by them, are those of the index with hashes.
@@ -420,13 +422,13 @@ def test_finalise_without_fingerprint_hashes(corpus, tmp_path):
     for f in range(without.num_fingerprints):
         assert without.heads(f).tolist() == with_hashes.heads(f).tolist()
     # The same option through the one-step builders.
-    built = build_index(corpus, str(tmp_path / "built"), LENGTH, WINDOW, n_workers=1, heads=2, fingerprint_hashes=False)
+    built = build_index(corpus, str(tmp_path / "built"), LENGTH, WINDOW, n_workers=1, nb_heads=2, fingerprint_hashes=False)
     assert not built.has_fingerprint_hashes and built.df.tolist() == with_hashes.df.tolist()
-    partial_only = build_index(
-        corpus, str(tmp_path / "partial2"), LENGTH, WINDOW, n_workers=1, partial=True, fingerprint_hashes=False
+    mergeable = build_index(
+        corpus, str(tmp_path / "partial2"), LENGTH, WINDOW, n_workers=1, compact_index=False, fingerprint_hashes=False
     )
-    assert partial_only.has_fingerprint_hashes  # ignored for a partial index
-    for index in (with_hashes, without, built, partial_only):
+    assert mergeable.has_fingerprint_hashes  # ignored when every fingerprint is kept
+    for index in (with_hashes, without, built, mergeable):
         index.close()
 
 

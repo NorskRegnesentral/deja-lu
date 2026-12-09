@@ -1,13 +1,16 @@
 """Building forward fingerprint indexes (see indexes.py for what an index holds).
 
-Three steps turn corpus files into the final index the clustering reads; each can
-be driven separately, e.g. one job per corpus file on a cluster and one merge:
+Three steps turn corpus files into the compact index the clustering reads; each can
+be driven separately, e.g. one job per corpus file on a cluster and one merge.  The
+intermediate indexes keep every fingerprint (``min_df = 1``: *partial* indexes, which
+can be merged); the last step drops the singletons (``min_df = 2``: the *final*,
+compact index, which cannot be merged further).
 
 1. **Shards** (``Indexer.index_file``).  The documents of a corpus file are
    tokenised and winnowed; their (fingerprint, position) pairs accumulate in a
    ``ShardBuffer`` and are written as a shard whenever the memory budget is
    reached.  A shard is a complete partial index: sorting its entries by
-   fingerprint gives the vocabulary, and since the entries of a fingerprint come
+   fingerprint gives the hash table, and since the entries of a fingerprint come
    out in doc id order, its document frequency and posting head as well.  Doc ids
    are the ranks of the document names in hash order (``indexes.doc_name_order``):
    pseudo-random, and a function of the names alone.
@@ -39,8 +42,8 @@ be driven separately, e.g. one job per corpus file on a cluster and one merge:
    needed to look hashes up, which the clustering never does; ``fingerprint_hashes=False``
    leaves it out of the final index.
 
-``build_index`` and ``merge_indexes`` chain the steps.  A final index cannot be
-merged (the singletons it dropped may be shared with other documents).
+``build_index`` and ``merge_indexes`` chain the steps; ``compact_index=False`` stops
+them at the partial index, for the per-file indexes of a corpus that are merged later.
 """
 
 import argparse
@@ -60,7 +63,6 @@ import psutil
 from . import indexes, utils, winnower
 from .indexes import MAX_POSITION, NO_FP, ForwardIndex
 
-DEFAULT_K = 8  # default head length
 PARTIAL_SUBDIR = "partial"  # where build_index / merge_indexes keep the partial index they finalise
 
 
@@ -75,15 +77,15 @@ def build_index(
     delete_existing: bool = False,
     min_length: Optional[int] = None,
     max_length: Optional[int] = None,
-    partial: bool = False,
-    heads: int = DEFAULT_K,
+    compact_index: bool = True,
+    nb_heads: int = 16,
     fingerprint_hashes: bool = True,
 ) -> ForwardIndex:
     """Index one corpus file into a single index directory and open it.
 
-    The shards go to ``index_dir/shards`` and are merged into ``index_dir`` (a
-    partial index) or, by default, into ``index_dir/partial``, which is then
-    finalised into ``index_dir``; the intermediate directories are deleted.
+    The shards go to ``index_dir/shards`` and are merged into ``index_dir/partial``,
+    which is then finalised into ``index_dir`` (or, with ``compact_index=False``,
+    merged into ``index_dir`` directly); the intermediate directories are deleted.
     ``index_dir`` is complete once it holds a meta.json; a build interrupted later
     than the shards is resumed with ``merge_indexes(index_dir + "/shards", index_dir)``.
 
@@ -102,15 +104,18 @@ def build_index(
             directory already holding an index raises an error.
         min_length: If set, only index documents with at least this many characters.
         max_length: If set, only index documents with at most this many characters.
-        partial: If True, stop at the partial index (every fingerprint, ids in hash
-            order; mergeable), e.g. for one file of a corpus split over several;
-            otherwise produce the final index the clustering reads.
-        heads: Head length K: the number of smallest doc ids kept per fingerprint
-            (default 8).
-        fingerprint_hashes: If False, the final index is written without its
+        compact_index: If True (default), produce the compact index the clustering
+            reads: the fingerprints found in a single document are dropped
+            (``min_df = 2``), after which the index cannot be merged.  Set it to
+            False for an index that is to be merged with others later, e.g. one
+            file of a corpus split over several (every fingerprint kept, ``min_df = 1``).
+        nb_heads: Head length K: the number of smallest doc ids kept per fingerprint
+            (default 16).
+        fingerprint_hashes: If False, the compact index is written without its
             fingerprint hash table (``fingerprints.npy``, ``fingerprint_blocks.npy``),
             which only the lookup of hashes needs, e.g. to query the index with text
-            it has not indexed; the clustering does not.  Ignored for a partial index.
+            it has not indexed; the clustering does not.  Ignored when
+            ``compact_index`` is False.
     """
     if os.path.exists(index_dir):
         if delete_existing:
@@ -119,15 +124,15 @@ def build_index(
             raise ValueError(f"{index_dir} already holds an index; pass delete_existing=True to rebuild it")
     shards_dir = os.path.join(index_dir, "shards")
 
-    indexer = Indexer(length, window_size, n_workers, max_memory_gb, heads)
+    indexer = Indexer(length, window_size, n_workers, max_memory_gb, nb_heads)
     shards = indexer.index_file(corpus_file, shards_dir, stop_after, min_length=min_length, max_length=max_length)
     if not shards:
         raise ValueError(f"No documents to index in {corpus_file}")
-    if partial and len(shards) == 1:  # a single shard already is the partial index
+    if not compact_index and len(shards) == 1:  # a single shard already is the partial index
         for name in os.listdir(shards[0]):
             os.replace(os.path.join(shards[0], name), os.path.join(index_dir, name))
     else:
-        _merge_and_finalise(shards, index_dir, n_workers, max_memory_gb, partial, fingerprint_hashes)
+        _merge_and_finalise(shards, index_dir, n_workers, max_memory_gb, compact_index, fingerprint_hashes)
     shutil.rmtree(shards_dir)
     return ForwardIndex(index_dir)
 
@@ -138,15 +143,16 @@ def merge_indexes(
     n_workers: Optional[int] = None,
     max_memory_gb: Optional[float] = None,
     delete_existing: bool = False,
-    partial: bool = False,
+    compact_index: bool = True,
     fingerprint_hashes: bool = True,
 ) -> ForwardIndex:
-    """Merge several partial indexes into one index and open it.
+    """Merge several partial indexes (``min_df = 1``) into one index and open it.
 
     Args:
-        sources: Either a list of index directories (shards, partial outputs of
-            build_index or of a previous merge), or a single directory whose
-            subdirectories holding a meta.json are merged, in sorted name order.
+        sources: Either a list of index directories (shards, outputs of
+            build_index with ``compact_index=False`` or of a previous merge), or a
+            single directory whose subdirectories holding a meta.json are merged,
+            in sorted name order.
         output_dir: Directory of the merged index.
         n_workers: Number of processes (default: the CPUs available to this process).
         max_memory_gb: Memory budget shared by the workers (default: 80% of the
@@ -154,10 +160,11 @@ def merge_indexes(
             container, whose limits are not detected).
         delete_existing: If True, an existing output_dir is deleted first; otherwise a
             directory already holding an index raises an error.
-        partial: If True, the result is the merged partial index; otherwise it is
-            merged into ``output_dir/partial`` and finalised into ``output_dir``
-            (see ``build_index``).
-        fingerprint_hashes: As for ``build_index``; ignored when ``partial``.
+        compact_index: If True (default), the inputs are merged into
+            ``output_dir/partial`` and finalised into ``output_dir``; otherwise the
+            result is the merged partial index, which can be merged again (see
+            ``build_index``).
+        fingerprint_hashes: As for ``build_index``; ignored when ``compact_index`` is False.
 
     Document ids are assumed to be unique across the inputs: no deduplication is
     performed.  The head length is that of the inputs, which must agree.
@@ -175,7 +182,7 @@ def merge_indexes(
             shutil.rmtree(output_dir)
         elif os.path.isfile(os.path.join(output_dir, indexes.META_FILE)):
             raise ValueError(f"{output_dir} already holds an index; pass delete_existing=True to replace it")
-    _merge_and_finalise(index_dirs, output_dir, n_workers, max_memory_gb, partial, fingerprint_hashes)
+    _merge_and_finalise(index_dirs, output_dir, n_workers, max_memory_gb, compact_index, fingerprint_hashes)
     return ForwardIndex(output_dir)
 
 
@@ -187,8 +194,9 @@ def finalise_index(
     delete_existing: bool = False,
     fingerprint_hashes: bool = True,
 ) -> ForwardIndex:
-    """Turn a partial index into the final index the clustering reads, and open it
-    (see the module docstring, step 3).  Arguments as for ``merge_indexes``."""
+    """Turn a partial index (``min_df = 1``) into the compact index the clustering
+    reads (``min_df = 2``), and open it (see the module docstring, step 3).
+    Arguments as for ``merge_indexes``."""
     partial_dir, output_dir = os.fspath(partial_dir), os.fspath(output_dir)
     if os.path.exists(output_dir):
         if delete_existing:
@@ -200,12 +208,12 @@ def finalise_index(
 
 
 def _merge_and_finalise(
-    index_dirs: List[str], output_dir: str, n_workers, max_memory_gb, partial: bool, fingerprint_hashes: bool = True
+    index_dirs: List[str], output_dir: str, n_workers, max_memory_gb, compact_index: bool, fingerprint_hashes: bool = True
 ) -> None:
-    """Merge ``index_dirs`` into the partial index ``output_dir``, or by default into
-    ``output_dir/partial`` and finalise that into ``output_dir`` (a single input is
-    finalised directly)."""
-    if partial:
+    """Merge ``index_dirs`` into ``output_dir/partial`` and finalise that into
+    ``output_dir`` (a single input is finalised directly), or without
+    ``compact_index`` merge them into the partial index ``output_dir``."""
+    if not compact_index:
         Merger(n_workers, max_memory_gb).merge(index_dirs, output_dir)
         return
     partial_dir = os.path.join(output_dir, PARTIAL_SUBDIR)
@@ -260,7 +268,7 @@ class Indexer:
         max_memory_gb: Memory budget of the shard buffer; a shard is written
             whenever the buffer would exceed it (default: 80% of the memory
             currently available).
-        heads: Head length K (default 8).
+        nb_heads: Head length K (default 16).
     """
 
     def __init__(
@@ -269,14 +277,14 @@ class Indexer:
         window_size: int = 6,
         n_workers: Optional[int] = None,
         max_memory_gb: Optional[float] = None,
-        heads: int = DEFAULT_K,
+        nb_heads: int = 16,
     ):
-        if heads < 1:
+        if nb_heads < 1:
             raise ValueError("the head length must be at least 1")
         self.n_workers, self.max_memory_gb = _resolve_resources(n_workers, max_memory_gb)
         self.winnower = winnower.Winnower(length=length, window_size=window_size)
         self.max_entries = int(self.max_memory_gb * 2**30 / ShardBuffer.PEAK_BYTES_PER_ENTRY)
-        self.k = heads
+        self.k = nb_heads
 
     def index_file(
         self,
@@ -389,7 +397,7 @@ class ShardBuffer:
     # ids and the packed entries, plus the transient copy made when the buffer grows.
     PEAK_BYTES_PER_ENTRY = 96
 
-    def __init__(self, meta: Dict[str, Any], k: int = DEFAULT_K):
+    def __init__(self, meta: Dict[str, Any], k: int = 16):
         """``k`` is the head length."""
         if k < 1:
             raise ValueError("the head length k must be at least 1")
@@ -617,7 +625,7 @@ class Merger:
 
         _write_head_blocks(output_dir, k)
         shutil.rmtree(parts_dir)
-        indexes.write_meta(output_dir, meta, k, final=False)
+        indexes.write_meta(output_dir, meta, k, min_df=1)
         print(f"Merged index: {n_docs:,} documents, {n_fps:,} fingerprints, {total_forward:,} forward entries. Done.")
 
     def _run(self, fn, tasks: list, unit: str) -> list:
@@ -668,12 +676,12 @@ def _doc_ranges(n_docs: int, n_entries: int, n_workers: int, max_memory_gb: floa
 
 def _common_meta(index_dirs: List[str]) -> Tuple[Dict[str, Any], int]:
     """The fingerprint parameters and head length shared by all inputs, raising if
-    they differ or if an input is a final index."""
+    they differ or if an input has already dropped its singletons (``min_df > 1``)."""
     meta, k = None, None
     for index_dir in index_dirs:
-        source_meta, source_k, final = indexes.read_meta(index_dir)
-        if final:
-            raise ValueError(f"{index_dir} is a final index (singletons dropped) and cannot be merged")
+        source_meta, source_k, min_df = indexes.read_meta(index_dir)
+        if min_df > 1:
+            raise ValueError(f"{index_dir} has dropped its singletons (min_df = {min_df}) and cannot be merged")
         if meta is not None and source_meta != meta:
             raise ValueError(f"Incompatible fingerprint metadata in {index_dir}")
         if k is not None and source_k != k:
@@ -856,9 +864,9 @@ class Finaliser:
     def finalise(self, partial_dir: str, output_dir: str, fingerprint_hashes: bool = True) -> None:
         """Write the final index of ``partial_dir`` to ``output_dir``; without the
         fingerprint hash table if ``fingerprint_hashes`` is False (see ``build_index``)."""
-        meta, k, final = indexes.read_meta(partial_dir)
-        if final:
-            raise ValueError(f"{partial_dir} already is a final index")
+        meta, k, min_df = indexes.read_meta(partial_dir)
+        if min_df > 1:
+            raise ValueError(f"{partial_dir} already is a final index (min_df = {min_df})")
         print(f"Finalising {partial_dir} into {output_dir}")
         os.makedirs(output_dir, exist_ok=True)
         parts_dir = os.path.join(output_dir, "_parts")
@@ -918,7 +926,7 @@ class Finaliser:
 
         _write_head_blocks(output_dir, k)
         shutil.rmtree(parts_dir)
-        indexes.write_meta(output_dir, meta, k, final=True)
+        indexes.write_meta(output_dir, meta, k, min_df=2)
         print(
             f"Final index: {n_docs:,} documents, {n_kept:,} of {n_fps:,} fingerprints kept "
             f"(the rest are singletons), {total_entries:,} of {n_entries:,} forward entries. Done."
@@ -1111,7 +1119,7 @@ if __name__ == "__main__":
     index_parser.add_argument("--length", type=int, default=4, help="k-gram length (default: 4)")
     index_parser.add_argument("--window_size", type=int, default=6, help="Winnowing window size (default: 6)")
     index_parser.add_argument("--stop_after", type=int, default=None, help="Index only this many documents")
-    index_parser.add_argument("--heads", type=int, default=DEFAULT_K, metavar="K", help=f"Head length (default: {DEFAULT_K})")
+    index_parser.add_argument("--nb_heads", type=int, default=16, metavar="K", help="Head length (default: 16)")
 
     merge_parser = subparsers.add_parser("merge", help="Merge the partial indexes found in a directory into one")
     merge_parser.add_argument("indexes_dir", help="Directory whose subdirectories are the indexes to merge")
@@ -1122,7 +1130,10 @@ if __name__ == "__main__":
     finalise_parser.add_argument("output_dir", help="Directory of the final index")
 
     for p in (index_parser, merge_parser):
-        p.add_argument("--partial", action="store_true", help="Stop at the partial index (mergeable) instead of finalising it")
+        p.add_argument(
+            "--no_compact_index", dest="compact_index", action="store_false",
+            help="Keep every fingerprint (min_df = 1) instead of finalising the index: for an index to be merged later",
+        )
     for p in (index_parser, merge_parser, finalise_parser):
         p.add_argument(
             "--no_fingerprint_hashes", dest="fingerprint_hashes", action="store_false",
@@ -1137,13 +1148,13 @@ if __name__ == "__main__":
     if args.task == "index":
         build_index(
             args.corpus_file, args.index_dir, args.length, args.window_size, args.n_workers, args.max_memory_gb,
-            args.stop_after, args.delete_existing, partial=args.partial, heads=args.heads,
+            args.stop_after, args.delete_existing, compact_index=args.compact_index, nb_heads=args.nb_heads,
             fingerprint_hashes=args.fingerprint_hashes,
         )
     elif args.task == "merge":
         merge_indexes(
             args.indexes_dir, args.output_dir, args.n_workers, args.max_memory_gb, args.delete_existing,
-            partial=args.partial, fingerprint_hashes=args.fingerprint_hashes,
+            compact_index=args.compact_index, fingerprint_hashes=args.fingerprint_hashes,
         )
     else:
         finalise_index(

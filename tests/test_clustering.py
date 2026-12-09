@@ -16,6 +16,8 @@ from deja_lu.clustering import (
     EDGE_DTYPE,
     AllFingerprints,
     ClusteringParams,
+    CountVotes,
+    RarityVotes,
     WindowMinDf,
     cluster_range,
     completed_ranges,
@@ -38,7 +40,7 @@ PARAMS = ClusteringParams(min_fragment_length=SHORT, omega=3, range_size=3, batc
 def index_dir(tmp_path_factory):
     root = tmp_path_factory.mktemp("small")
     corpus = write_corpus(root / "corpus.jsonl", SMALL_DOCS)
-    build_index(corpus, str(root / "index"), LENGTH, WINDOW, n_workers=1, heads=K).close()
+    build_index(corpus, str(root / "index"), LENGTH, WINDOW, n_workers=1, nb_heads=K).close()
     return str(root / "index")
 
 
@@ -108,10 +110,14 @@ def test_cluster_range_finds_the_reuse_relations(index):
     parts = [cluster_range(index, comparator, lo, min(lo + 3, index.num_documents), PARAMS) for lo in range(0, index.num_documents, 3)]
     assert np.concatenate(parts).tolist() == edges.tolist()
     assert len(cluster_range(index, comparator, 0, 0, PARAMS)) == 0
+    # Batching is an implementation detail: the edges do not depend on it.
+    for batch_size in (1, 10):
+        params = ClusteringParams(**{**PARAMS.to_dict(), "batch_size": batch_size})
+        assert cluster_range(index, comparator, 0, index.num_documents, params).tolist() == edges.tolist()
 
 
 def test_seed_extractors(index):
-    assert index.is_final
+    assert index.min_df == 2
     df = np.asarray(index.df)
     assert df.min() >= 2
     rare = ClusteringParams(**{**PARAMS.to_dict(), "max_df": 2})  # the orig/twin and pair fingerprints only
@@ -140,8 +146,8 @@ def test_seed_extractors(index):
 
 def test_partial_index_is_refused(tmp_path):
     corpus = write_corpus(tmp_path / "corpus.jsonl", SMALL_DOCS[:4])
-    with build_index(corpus, str(tmp_path / "index"), LENGTH, WINDOW, n_workers=1, heads=K, partial=True) as partial:
-        with pytest.raises(ValueError, match="final"):
+    with build_index(corpus, str(tmp_path / "index"), LENGTH, WINDOW, n_workers=1, nb_heads=K, compact_index=False) as partial:
+        with pytest.raises(ValueError, match="min_df >= 2"):
             cluster_range(partial, PARAMS.comparator(partial), 0, 1, PARAMS)
 
 
@@ -154,12 +160,51 @@ def test_all_fingerprints_seeds_find_at_least_the_window_edges(index):
     assert set(map(tuple, window.tolist())) <= set(map(tuple, every.tolist()))
 
 
+def test_vote_weightings():
+    params = ClusteringParams(max_df=200)
+    df = np.array([2, 20, 200], dtype=np.uint32)
+    assert CountVotes(params)(df).tolist() == [1.0, 1.0, 1.0]
+    weights = RarityVotes(params)(df)
+    assert weights.tolist() == pytest.approx([1.0, 0.5, 0.0])  # log(100)/log(100), log(10)/log(100), 0
+    assert np.all(np.diff(RarityVotes(params)(np.arange(2, 201))) < 0)
+    with pytest.raises(ValueError, match="max_df"):
+        ClusteringParams(votes="rarity", max_df=2)
+    with pytest.raises(ValueError):
+        ClusteringParams(votes="idf")
+
+
+def test_rarity_weighted_votes_let_a_single_rare_seed_suffice(index):
+    comparator = PARAMS.comparator(index)
+    n = index.num_documents
+    # One seed per document, its rarest fingerprint: no candidate ever gets two votes...
+    one_seed = {**PARAMS.to_dict(), "omega": 1000}
+    assert len(cluster_range(index, comparator, 0, n, ClusteringParams(**one_seed))) == 0
+    # ...but a seed found in two documents only (weight 1) is enough on its own: the
+    # twins and the pair, whose rarest fingerprints have df 2, are found.  (The five
+    # copies of the passage have df 5 inside it, weight below 1; whether some quotes
+    # share a rarer fingerprint of a boundary window depends on the winnowing.)
+    rarity = ClusteringParams(**{**one_seed, "votes": "rarity", "min_votes": 1.0})
+    edges = cluster_range(index, comparator, 0, n, rarity)
+    assert np.all(edges["other"] < edges["doc"])
+    assert {(int(e["doc"]), int(e["other"])) for e in edges} <= possible_pairs(index)
+    found = {frozenset((e["doc"], e["other"])) for e in edges_with_names(index, edges)}
+    assert {frozenset({"orig", "twin"}), frozenset({"pair-a", "pair-b"})} <= found
+    # With the usual seeds, rarity weighting finds at least the counted edges on this
+    # corpus (every eligible fingerprint has df <= 5, so two votes weigh over 1).
+    params = ClusteringParams(**{**PARAMS.to_dict(), "votes": "rarity", "min_votes": 1.0})
+    counted = cluster_range(index, comparator, 0, n, PARAMS)
+    weighted = cluster_range(index, comparator, 0, n, params)
+    check_edges(index, weighted)
+    assert set(map(tuple, counted.tolist())) <= set(map(tuple, weighted.tolist()))
+
+
 def test_params_validation_and_round_trip():
     assert ClusteringParams.from_dict(PARAMS.to_dict()) == PARAMS
     with pytest.raises(ValueError):
         ClusteringParams(seeds="random")
     with pytest.raises(ValueError):
         ClusteringParams(min_votes=0)
+    assert ClusteringParams(min_votes=0.5).min_votes == 0.5
     with pytest.raises(ValueError):
         ClusteringParams(head_length=0)
 

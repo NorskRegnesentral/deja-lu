@@ -112,7 +112,7 @@ def check_df_and_heads(index, k):
 def small_dir(tmp_path_factory):
     root = tmp_path_factory.mktemp("small")
     corpus = write_corpus(root / "corpus.jsonl", SMALL_DOCS)
-    build_index(corpus, str(root / "index"), LENGTH, WINDOW, n_workers=1, heads=K_SMALL, partial=True).close()
+    build_index(corpus, str(root / "index"), LENGTH, WINDOW, n_workers=1, nb_heads=K_SMALL, compact_index=False).close()
     return str(root / "index")
 
 
@@ -260,13 +260,13 @@ def small_final(tmp_path_factory):
     root = tmp_path_factory.mktemp("small_final")
     corpus = write_corpus(root / "corpus.jsonl", SMALL_DOCS)
     # Several shards and fingerprint ranges, merged into a final index.
-    index = build_index(corpus, str(root / "index"), LENGTH, WINDOW, n_workers=2, max_memory_gb=1e-6, heads=K_SMALL)
+    index = build_index(corpus, str(root / "index"), LENGTH, WINDOW, n_workers=2, max_memory_gb=1e-6, nb_heads=K_SMALL)
     yield index
     index.close()
 
 
 def test_final_index_keeps_shared_fingerprints_only(small, small_final):
-    assert small_final.is_final
+    assert small_final.min_df == 2
     shared = {int(small.fingerprints[f]) for f, docs in postings(small).items() if len(docs) >= 2}
     assert set(np.asarray(small_final.fingerprints).tolist()) == shared
     df = np.asarray(small_final.df)
@@ -314,7 +314,7 @@ def big(tmp_path_factory):
     n_entries = sum(len(W.get_winnowed_fingerprints(" ".join(t))[0]) for _, t in docs)
     per_shard_gb = (n_entries / 5) * ShardBuffer.PEAK_BYTES_PER_ENTRY / 2**30
     index = build_index(
-        corpus, str(root / "index"), LENGTH, WINDOW, n_workers=2, max_memory_gb=per_shard_gb, heads=2, partial=True
+        corpus, str(root / "index"), LENGTH, WINDOW, n_workers=2, max_memory_gb=per_shard_gb, nb_heads=2, compact_index=False
     )
     yield index
     index.close()

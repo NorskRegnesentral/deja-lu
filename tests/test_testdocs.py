@@ -1,0 +1,245 @@
+"""Tests of the generation of test documents (experiments/testdocs.py), without any
+LLM: the rewriting function of the negatives is replaced by stubs."""
+
+import os
+import random
+import sys
+
+import numpy as np
+import orjson
+import pytest
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+pytest.importorskip("pyphen")
+pytest.importorskip("filelock")
+from experiments import testdocs  # noqa: E402
+
+WORDS = (
+    "alpha bravo charlie delta echo foxtrot golf hotel india juliet kilo lima mike "
+    "november oscar papa quebec romeo sierra tango uniform victor whiskey yankee zulu"
+).split()
+
+
+def make_text(rng: random.Random, nb_sentences: int) -> str:
+    """Prose of nb_sentences sentences of 5 to 6 words (25 characters or more)."""
+    sentences = []
+    for _ in range(nb_sentences):
+        words = [rng.choice(WORDS) for _ in range(rng.randint(5, 6))]
+        sentences.append(" ".join(words).capitalize() + ".")
+    return " ".join(sentences)
+
+
+def make_corpus(nb_docs: int, nb_sentences: int, prefix: str = "doc", seed: int = 0) -> testdocs.Corpus:
+    rng = random.Random(seed)
+    corpus = testdocs.Corpus()
+    corpus.data = [{"id": f"{prefix}-{i:04d}", "text": make_text(rng, nb_sentences)} for i in range(nb_docs)]
+    return corpus
+
+
+def write_jsonl(path, docs):
+    with open(path, "wb") as f:
+        for doc in docs:
+            f.write(orjson.dumps(doc) + b"\n")
+
+
+@pytest.fixture(autouse=True)
+def seed_numpy():
+    np.random.seed(0)
+    random.seed(0)
+
+
+def test_chunk_max_keeps_words_and_bounds():
+    text = make_text(random.Random(0), 30)
+    chunks = testdocs.chunk_max(text, 60)
+    assert len(chunks) > 5
+    assert all(len(c) <= 60 for c in chunks)
+    assert " ".join(chunks) == text
+
+
+def test_test_doc_id():
+    assert testdocs.test_doc_id("abcdefgh", testdocs.POSITIVE) == "abcd-pos"
+    assert testdocs.test_doc_id("abcdefgh", testdocs.NEGATIVE) == "abcd-neg"
+    assert len(testdocs.test_doc_id("xyz-0001", testdocs.POSITIVE)) == len("xyz-0001")
+
+
+def test_corpus_sampling_without_replacement(tmp_path):
+    path = tmp_path / "corpus.jsonl"
+    write_jsonl(path, make_corpus(3, 10).data)
+    corpus = testdocs.Corpus(str(path), exclude_ids={"doc-0001"})
+    assert [doc["id"] for doc in corpus.data] == ["doc-0000", "doc-0002"]
+
+    drawn = {corpus.sample_doc(min_length=10, replace=False)["id"] for _ in range(2)}
+    assert drawn == {"doc-0000", "doc-0002"}
+    with pytest.raises(testdocs.CorpusExhausted):
+        corpus.sample_doc(min_length=10, replace=False)
+
+    corpus = testdocs.Corpus(str(path))
+    for _ in range(5):
+        corpus.sample_doc(min_length=10)
+    assert len(corpus.data) == 3
+    with pytest.raises(testdocs.CorpusExhausted):
+        corpus.sample_doc(min_length=10_000)
+
+
+# ------------------------------------------------------------------ negatives
+
+
+def identity(chunks):
+    return list(chunks)
+
+
+def unrelated(chunks):
+    return [f"{i:05d} 00000 11111 22222" for i in range(len(chunks))]
+
+
+def test_negative_rewrite_shuffles_and_rewrites():
+    corpus = make_corpus(1, 20)
+    calls = []
+
+    def recording(chunks):
+        calls.append(list(chunks))
+        return identity(chunks)
+
+    gen = testdocs.NegativeGenerator(corpus, paraphrase=recording, sw_threshold=15, chunk_size=60)
+    text = corpus.data[0]["text"]
+    rewritten = gen.rewrite(text)
+    assert len(calls) == 1 and calls[0] != testdocs.chunk_max(text, 60)  # shuffled
+    assert sorted(calls[0]) == sorted(testdocs.chunk_max(text, 60))
+    assert rewritten != text and sorted(rewritten.split()) == sorted(text.split())
+
+
+def test_negative_sample_stops_below_threshold():
+    corpus = make_corpus(2, 20)
+    gen = testdocs.NegativeGenerator(corpus, paraphrase=unrelated, sw_threshold=15, chunk_size=60, max_rounds=3)
+    doc = gen.sample()
+    assert doc["type"] == testdocs.NEGATIVE
+    assert doc["source_doc_id"] in {"doc-0000", "doc-0001"}
+    assert doc["id"] == doc["source_doc_id"][:-4] + "-neg"
+    assert doc["nb_rounds"] == 1
+    assert doc["oracle_score"] < 15
+    assert doc["ngram_overlap"] == 0.0
+    assert set(doc["text"]) <= set("0123456789 ")
+    assert len(corpus.data) == 1  # the source document is used up
+
+
+def test_negative_sample_gives_up_after_max_rounds():
+    corpus = make_corpus(1, 20)
+    calls = []
+
+    def recording(chunks):
+        calls.append(1)
+        return identity(chunks)
+
+    # Shuffled but unchanged sentences of 25+ characters always align above 15
+    gen = testdocs.NegativeGenerator(corpus, paraphrase=recording, sw_threshold=15, chunk_size=60, max_rounds=3)
+    with pytest.raises(RuntimeError, match="giving up"):
+        gen.sample()
+    assert len(calls) == 3
+
+
+# ------------------------------------------------------------------ positives
+
+
+@pytest.fixture
+def positive_generator():
+    corpus = make_corpus(2, 60, seed=1)
+    other = make_corpus(5, 20, prefix="other", seed=2)
+    return testdocs.PositiveGenerator(corpus, other, sw_threshold=300, target_length=1200, slack=30)
+
+
+def test_select_passage(positive_generator):
+    text = positive_generator.corpus.data[0]["text"]
+    for _ in range(5):
+        passage = positive_generator.select_passage(text)
+        assert 310 <= len(passage) < 330
+        start = text.find(passage)
+        assert start == 0 or text[start - 2 : start] == ". "
+    assert positive_generator.select_passage("Too short.") is None
+
+
+def test_edit_keeps_score_above_threshold(positive_generator):
+    text = positive_generator.corpus.data[0]["text"]
+    passage = positive_generator.select_passage(text)
+    edited, score, nb_edits = positive_generator.edit(passage)
+    assert edited != passage
+    assert nb_edits >= 1
+    assert 300 <= score < 330
+    assert positive_generator.aligner.get_largest_region_score(passage, edited) == score
+
+
+def test_pad_before_and_after(positive_generator):
+    text = "Central passage of the test document."
+    padded, meta = positive_generator.pad(text)
+    assert len(padded) >= 1200
+    assert text in padded
+    assert meta["before"] or meta["after"]
+    if meta["before"]:
+        assert padded.startswith(meta["before"][0]["added"])
+    if meta["after"]:
+        assert padded.endswith(meta["after"][-1]["added"])
+    assert all(p["doc_id"].startswith("other") for p in meta["before"] + meta["after"])
+
+    positive_generator.target_length = 0
+    assert positive_generator.pad(text) == (text, {"before": [], "after": []})
+
+
+def test_positive_sample(positive_generator):
+    doc = positive_generator.sample()
+    assert doc["type"] == testdocs.POSITIVE
+    assert doc["id"] == doc["source_doc_id"][:-4] + "-pos"
+    assert doc["oracle_score"] >= 300
+    assert 310 <= doc["fragment_length"] < 330
+    assert doc["nb_edits"] >= 1
+    assert len(doc["text"]) >= 1200
+    assert positive_generator.aligner.get_largest_region_score(doc["source_text"], doc["text"]) >= 300
+    assert len(positive_generator.corpus.data) == 1
+
+
+# ------------------------------------------------------------------- pipeline
+
+
+def test_append_until_stops_when_corpus_exhausted(tmp_path):
+    path = tmp_path / "out.jsonl"
+    produced = iter([{"id": "a"}, {"id": "b"}])
+
+    def make_doc():
+        try:
+            return next(produced)
+        except StopIteration:
+            raise testdocs.CorpusExhausted("no documents left")
+
+    testdocs._append_until(str(path), 5, make_doc)
+    assert testdocs.count_lines(str(path)) == 2
+
+
+def test_append_until_skips_sources_used_by_other_jobs(tmp_path):
+    path = tmp_path / "out.jsonl"
+    write_jsonl(path, [{"id": "x-neg", "source_doc_id": "x0000"}])  # written by another job
+    produced = iter([{"id": "x-neg", "source_doc_id": "x0000"}, {"id": "y-neg", "source_doc_id": "y0000"}])
+
+    testdocs._append_until(str(path), 2, lambda: next(produced))
+    with open(path, "rb") as f:
+        assert [orjson.loads(line)["source_doc_id"] for line in f] == ["x0000", "y0000"]
+    assert testdocs.used_source_ids(str(path)) == {"x0000", "y0000"}
+
+
+def test_merge_test_documents(tmp_path):
+    pos_path, neg_path, out_path = (str(tmp_path / f) for f in ("pos.jsonl", "neg.jsonl", "out.jsonl"))
+    write_jsonl(pos_path, [{"id": f"p{i}-pos", "text": "p", "source_doc_id": f"p{i}0000", "source_text": "s", "before": []} for i in range(3)])
+    write_jsonl(neg_path, [{"id": f"n{i}-neg", "text": "n", "source_doc_id": f"n{i}0000", "source_text": "s"} for i in range(3)])
+
+    testdocs.merge_test_documents(pos_path, neg_path, out_path, nb_docs=4, seed=0)
+    with open(out_path, "rb") as f:
+        docs = [orjson.loads(line) for line in f]
+    assert len(docs) == 4
+    assert sorted(d["type"] for d in docs) == ["negative"] * 2 + ["positive"] * 2
+    assert len({d["id"] for d in docs}) == 4
+    assert all("source_text" not in d and "before" not in d for d in docs)
+
+    # A complete file is left untouched by a second (concurrent) job
+    before = open(out_path, "rb").read()
+    testdocs.merge_test_documents(pos_path, neg_path, out_path, nb_docs=4, seed=1)
+    assert open(out_path, "rb").read() == before
+
+    with pytest.raises(ValueError, match="only 3"):
+        testdocs.merge_test_documents(pos_path, neg_path, out_path, nb_docs=8)

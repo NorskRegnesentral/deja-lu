@@ -1,0 +1,1146 @@
+"""Generation of test documents for evaluating the detection of text reuse.
+
+A test document is either a *positive* (it contains a long segment copied, with light
+surface edits, from a document of the indexed corpus) or a *negative* (a document of the
+corpus rewritten so thoroughly that no segment of it aligns with the original any more).
+Whether two texts share a segment is decided by an oracle: the Smith-Waterman (SW) score
+of their best local alignment (see ``experiments/oracle.py``).
+
+Positive test documents
+    1. A passage of about ``sw_threshold`` characters (plus a small slack of 5 %) is
+       taken from a corpus document, at sentence boundaries.
+    2. Random surface edits are applied to it one at a time (hyphenation, casing
+       changes, boilerplate insertions, switches of unicode normalisation), until the
+       next edit would bring the SW score with the original passage below
+       ``sw_threshold``.  The score of the positives thus lands just above the
+       threshold, which only leaves room for a handful of edits.
+    3. The edited passage is padded, before and after, with text from documents that
+       are *not* in the corpus, up to the length of the negatives.
+
+Negative test documents
+    1. A corpus document is split into chunks of at most 300 characters (at sentence
+       boundaries), and the chunks are shuffled.
+    2. Every chunk is rewritten by an LLM asked to change most of the words.
+    3. If the SW score between the result and the original document is still at least
+       ``sw_threshold``, steps 1-2 are repeated on the result.
+
+Usage
+-----
+
+Every corpus document is used as the source of at most one positive and one negative.
+The ``id`` of a test document is derived from the id of its source document, by
+replacing its last four characters with ``-pos`` or ``-neg`` (same length).
+
+A JSONL file of test documents (``id``, ``text``, ``type`` and ``source_doc_id`` per
+line, half positives and half negatives) is built from a corpus in one call::
+
+    python -c "import experiments.testdocs as t; t.build_test_documents(
+        '/path/to/corpus_dir',              # corpus file(s): .jsonl, .jsonl.gz, .jsonl.zst
+        'eval_data/outofcorpus_sample.jsonl',  # texts NOT in the corpus (pads the positives)
+        'eval_data/test_documents.jsonl',
+        nb_docs=2000, pos_sw_threshold=2000, neg_sw_threshold=200)"
+
+Each step can also be run on its own (for instance to spread the LLM-based negatives
+over several GPU jobs appending to the same file), using the same intermediate files:
+
+    1. ``sample_corpus(corpus, nb_docs, 'corpus_sample.jsonl')``
+    2. ``generate_negatives('corpus_sample.jsonl', 'negatives.jsonl', 1000, sw_threshold=200)``
+    3. ``generate_positives('corpus_sample.jsonl', 'outofcorpus.jsonl', 'positives.jsonl',
+       1000, sw_threshold=2000, target_length='negatives.jsonl')``
+    4. ``merge_test_documents('positives.jsonl', 'negatives.jsonl', 'test_documents.jsonl', 2000)``
+
+``build_test_documents`` is resumable: it reuses the intermediate files of its work
+directory and only tops up the negatives / positives files to the required number of
+documents.  Several jobs can also run it concurrently with the same arguments (e.g.
+several GPU jobs submitted at once) to speed up the generation: they share the
+intermediate files, which are written under file locks, and the first job to finish
+writes the merged file.
+"""
+
+import os
+import random
+import re
+from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple, Union
+
+import filelock
+import numpy as np
+import orjson
+import pyphen
+import tqdm
+
+from deja_lu import utils
+from experiments import oracle
+
+POSITIVE = "positive"
+NEGATIVE = "negative"
+
+DEFAULT_LLM = "Qwen/Qwen2-7B-Instruct"
+
+BOILERPLATE_SEGMENTS = [
+    "This article is part of our ongoing coverage of [Topic].",
+    "Subscribe to our newsletter for the latest updates.",
+    "Follow us on social media for more insights.",
+    "Related articles: [Link1], [Link2], [Link3].",
+    *[f"© 20{i} Company Name. All rights reserved." for i in range(18, 26)],
+    "Privacy Policy | Terms of Service | Contact Us",
+    "Sign up for our free trial today!",
+    "Download our app for the best experience.",
+    "Join our community forum to discuss this topic.",
+    *[f"{i}/{j}" for j in range(2, 10) for i in range(1, j + 1)],
+    "Next Page >",
+    *[f"Page {i} of {j}" for j in range(2, 5) for i in range(1, j + 1)],
+    "Previous Page <",
+    "Share this article: [Facebook] [Twitter] [LinkedIn]",
+    "Advertise with us",
+    "About Us | Careers | Press | Investors",
+    "This content may be subject to copyright.",
+    "For more information, visit our website.",
+    "Read more: [Link to related article]",
+    "Continue reading >",
+    "Comments are closed.",
+    "Click here to learn more.",
+    "Sponsored content.",
+    "You may also like:",
+    "Back to top.",
+    "Log in to continue reading.",
+    "Breaking news alerts available.",
+    "Read the full report here.",
+    "Source: [Link]",
+    "Story continues below.",
+    "Recommended for you.",
+    "Register for free to access more.",
+    "This page was last updated recently.",
+    "Exclusive content for subscribers.",
+    "Watch the video below.",
+    "Leave a comment.",
+    "See all latest stories.",
+]
+
+REWRITE_PROMPT = """You are a helpful assistant for paraphrasing text. Your task is to take the input text and produce a new version that retains the meaning but with different words. You should change most of the words in the text.
+
+Here is the input text:
+{text}
+
+Just output the paraphrase. DO NOT include any commentary or explanation, either before or after."""
+
+
+def build_test_documents(
+    corpus: Union[str, Iterable[str]],
+    out_of_corpus_sample: str,
+    output_path: str,
+    nb_docs: int = 2000,
+    pos_sw_threshold: float = 2000,
+    neg_sw_threshold: float = 200,
+    nb_corpus_docs: int = 10_000,
+    work_dir: Optional[str] = None,
+    llm_model: str = DEFAULT_LLM,
+    seed: Optional[int] = None,
+    min_doc_length: int = 3_000,
+    max_doc_length: int = 15_000,
+) -> str:
+    """Build a JSONL file of nb_docs test documents (half positives and half negatives)
+    from a corpus in one call, chaining sample_corpus, generate_negatives,
+    generate_positives and merge_test_documents.
+
+    The intermediate files are written to work_dir (default: ``<output stem>_work/``
+    next to output_path) and reused when present: the corpus sample is kept if it
+    already has nb_corpus_docs documents, and the negatives / positives files are only
+    topped up to the required number of documents.  A run can thus be interrupted and
+    restarted, or complemented by other jobs appending to the same intermediate files
+    with generate_negatives / generate_positives.
+
+    Args:
+        corpus: corpus file (.jsonl, .jsonl.gz, .jsonl.zst), directory of corpus files,
+            or collection of files and directories (the indexed corpus).
+        out_of_corpus_sample: JSONL file of documents not in the corpus, used to pad
+            the positives.
+        output_path: destination JSONL file of the test documents.
+        nb_docs: total number of test documents (split 50/50).
+        pos_sw_threshold: minimum Smith-Waterman score of the shared segment of the
+            positives.
+        neg_sw_threshold: Smith-Waterman score the negatives must stay below.
+        nb_corpus_docs: size of the corpus sample the test documents are generated from.
+        work_dir: directory of the intermediate files.
+        llm_model: LLM used to rewrite the negatives (see Paraphraser).
+        seed: seed of the final sampling and shuffling.
+        min_doc_length, max_doc_length: see sample_corpus.
+
+    The positives are padded to the median length of the negatives.  Several jobs can
+    run this function concurrently on the same output_path (and work_dir) to speed up
+    the generation: they share the intermediate files and the first to finish writes
+    the merged file.  Returns output_path.
+    """
+    if work_dir is None:
+        stem = os.path.splitext(os.path.abspath(output_path))[0]
+        work_dir = f"{stem}_work"
+    os.makedirs(work_dir, exist_ok=True)
+    nb_neg = nb_docs // 2
+    nb_pos = nb_docs - nb_neg
+
+    corpus_sample = os.path.join(work_dir, "corpus_sample.jsonl")
+    negatives_path = os.path.join(work_dir, f"negatives_sw{neg_sw_threshold:g}.jsonl")
+    positives_path = os.path.join(work_dir, f"positives_sw{pos_sw_threshold:g}.jsonl")
+
+    print(f"[1/4] Corpus sample: {corpus_sample}", flush=True)
+    # Several jobs may build the same set of test documents concurrently (to spread
+    # the LLM work over GPUs): the corpus sample is written by the first one, under a
+    # lock, and the generation steps append to shared files (see _append_until).
+    with filelock.FileLock(f"{corpus_sample}.lock"):
+        if count_lines(corpus_sample) >= nb_corpus_docs:
+            print("      already present, skipping")
+        else:
+            sample_corpus(
+                corpus=corpus, nb_docs=nb_corpus_docs, output_path=corpus_sample, min_length=min_doc_length, max_length=max_doc_length
+            )
+
+    print(f"[2/4] {nb_neg} negatives (SW < {neg_sw_threshold}): {negatives_path}", flush=True)
+    generate_negatives(
+        corpus_sample=corpus_sample, output_path=negatives_path, nb_docs=nb_neg, sw_threshold=neg_sw_threshold, llm_model=llm_model
+    )
+    print(f"[3/4] {nb_pos} positives (SW >= {pos_sw_threshold}): {positives_path}", flush=True)
+    generate_positives(
+        corpus_sample=corpus_sample,
+        out_of_corpus_sample=out_of_corpus_sample,
+        output_path=positives_path,
+        nb_docs=nb_pos,
+        sw_threshold=pos_sw_threshold,
+        target_length=negatives_path,
+    )
+
+    print(f"[4/4] Merging into {output_path}", flush=True)
+    return merge_test_documents(positives_path, negatives_path, output_path, nb_docs, seed)
+
+
+class CorpusExhausted(RuntimeError):
+    """Raised when no document of the corpus (left) satisfies the length bounds."""
+
+
+class Corpus:
+    """Corpus of documents which can be sampled."""
+
+    def __init__(self, jsonl_path: Optional[str] = None, exclude_ids: Iterable[str] = ()):
+        """Initialize the Corpus by loading documents from a JSONL file, leaving out
+        the documents whose id is in exclude_ids (e.g. the sources of test documents
+        generated by a previous run)."""
+        exclude = set(exclude_ids)
+        self.data = []
+        if jsonl_path is not None:
+            with open(jsonl_path, "r") as f:
+                for line in f:
+                    doc = orjson.loads(line)
+                    if doc_id(doc) not in exclude:
+                        self.data.append(doc)
+
+    def sample_doc(
+        self, min_length: int = 1000, max_length: int = 50000, replace: bool = True
+    ) -> dict:
+        """Sample a document from the corpus whose text length lies within the given
+        bounds.  With replace=False, the document is removed from the corpus, so that
+        it is never sampled again.  Raises CorpusExhausted if no document fits."""
+        candidates = [
+            i for i, doc in enumerate(self.data) if min_length <= len(doc["text"]) <= max_length
+        ]
+        if not candidates:
+            raise CorpusExhausted(
+                f"No document (left) of {min_length} to {max_length} characters in the corpus."
+            )
+        idx = candidates[np.random.randint(len(candidates))]
+        doc = self.data.pop(idx) if not replace else self.data[idx]
+        return {k: v for k, v in doc.items() if k not in {"seg_langs", "web-register", "doc_scores"}}
+
+
+def doc_id(doc: dict) -> str:
+    return doc.get("id", doc.get("u", "unknown"))
+
+
+def test_doc_id(source_id: str, label: str) -> str:
+    """Id of a test document derived from its source document: the last four
+    characters of the source id are replaced by "-pos" or "-neg", which keeps the
+    length of the id unchanged."""
+    return source_id[:-4] + ("-pos" if label == POSITIVE else "-neg")
+
+
+def used_source_ids(jsonl_path: str) -> set:
+    """Ids of the source documents of the test documents already in a JSONL file
+    (empty if the file does not exist)."""
+    ids = set()
+    if os.path.exists(jsonl_path):
+        with open(jsonl_path, "rb") as f:
+            for line in f:
+                if line.strip():
+                    source_id = orjson.loads(line).get("source_doc_id")
+                    if source_id is not None:
+                        ids.add(source_id)
+    return ids
+
+
+# ============================================================ positive documents
+
+
+class PositiveGenerator:
+    """Generator of positive test documents: texts which do contain a segment shared
+    with a corpus document, according to the oracle."""
+
+    def __init__(
+        self,
+        corpus: Corpus,
+        other_corpus: Optional[Corpus] = None,
+        sw_threshold: float = 2000,
+        target_length: int = 0,
+        slack: Optional[float] = None,
+    ):
+        """Initialize the generator.
+
+        Args:
+            corpus: corpus the shared passages are taken from.
+            other_corpus: corpus of documents *not* in the indexed corpus, used to pad
+                the positives (default: corpus itself).
+            sw_threshold: minimum Smith-Waterman score the edited passage must keep
+                with its source.
+            target_length: length (in characters) the positives are padded to (0: no
+                padding).
+            slack: room left for the edits: the passage is up to slack characters
+                longer than sw_threshold (default: 5 % of sw_threshold).
+        """
+        self.corpus = corpus
+        self.other_corpus = corpus if other_corpus is None else other_corpus
+        self.sw_threshold = sw_threshold
+        self.target_length = target_length
+        self.slack = 0.05 * sw_threshold if slack is None else slack
+        if self.slack <= 0:
+            raise ValueError("slack must be positive")
+        self.dic = pyphen.Pyphen(lang="en")
+        self.aligner = oracle.LocalAligner()
+        self.edit_functions = [
+            self.add_hyphenation,
+            self.change_casing,
+            self.add_boilerplate_segment,
+            self.switch_normalisation,
+        ]
+
+    def sample(self) -> Optional[dict]:
+        """Generate one positive test document: a passage of a random corpus document,
+        edited while keeping a Smith-Waterman score of at least sw_threshold with the
+        original, then padded with text from other_corpus up to target_length.
+
+        Each corpus document is used at most once.  Returns None (to be skipped) when
+        no suitable passage is found in the sampled document, or when no edit can be
+        applied to it.
+        """
+        doc = self.corpus.sample_doc(int(self.sw_threshold * 1.1), replace=False)
+        self.aligner.cache.clear()  # see NegativeGenerator.sample
+        passage = self.select_passage(doc["text"])
+        if passage is None:
+            print("No suitable passage found. Skipping.")
+            return None
+        print("Working on passage from %s of length %i" % (doc_id(doc), len(passage)), flush=True)
+
+        edited = self.edit(passage)
+        if edited is None:
+            print("Could not edit passage. Skipping.")
+            return None
+        edited_passage, score, nb_edits = edited
+        text, padding = self.pad(edited_passage)
+        return {
+            "id": test_doc_id(doc_id(doc), POSITIVE),
+            "text": text,
+            "type": POSITIVE,
+            "source_doc_id": doc_id(doc),
+            "source_text": doc["text"],
+            "oracle_score": score,
+            "fragment_length": len(passage),
+            "nb_edits": nb_edits,
+            **padding,
+        }
+
+    def select_passage(self, text: str) -> Optional[str]:
+        """Random passage of the text of between sw_threshold + 10 and
+        sw_threshold + slack characters (the slack is the room left for the edits).
+
+        The passage starts at a sentence boundary and ends at one when possible; when
+        the last sentence would make it too long, only its beginning is taken, cut at a
+        clause or word boundary.  Returns None if no passage fits (text too short, or
+        a word longer than the slack at the cut)."""
+        min_length = self.sw_threshold + min(10.0, self.slack / 2)
+        max_length = self.sw_threshold + self.slack
+        sentences = split_units(text)
+        # Sentences from which enough text follows (joined with single spaces)
+        remaining = np.cumsum([len(s) + 1 for s in reversed(sentences)])[::-1] - 1
+        starts = np.flatnonzero(remaining >= min_length)
+        if len(starts) == 0:
+            return None
+        start = int(np.random.choice(starts))
+
+        passage = ""
+        for sentence in sentences[start:]:
+            candidate = f"{passage} {sentence}" if passage else sentence
+            if len(candidate) < min_length:
+                passage = candidate
+                continue
+            if len(candidate) < max_length:
+                return candidate
+            # The sentence overshoots: cut it at a clause or word boundary instead
+            for unit in split_units(sentence, max_unit_size=int(max_length - min_length)):
+                passage = f"{passage} {unit}" if passage else unit
+                if len(passage) >= min_length:
+                    return passage if len(passage) < max_length else None
+            return None
+        return None
+
+    def edit(self, text: str, max_attempts: int = 100) -> Optional[Tuple[str, float, int]]:
+        """Apply random surface edits to the text, one at a time, until the next edit
+        would bring the Smith-Waterman score with the original text below sw_threshold
+        (or until max_attempts edits have been tried).
+
+        Returns (edited text, its score, number of edits applied), or None if not a
+        single edit could be applied.
+        """
+        source = text
+        accepted: Optional[Tuple[str, float, int]] = None
+        for _ in range(max_attempts):
+            edit_function = self.edit_functions[np.random.randint(len(self.edit_functions))]
+            edited = edit_function(text)
+            if edited == text:
+                continue
+            print(".", end="", flush=True)
+            score = self.aligner.get_largest_region_score(source, edited)
+            if score < self.sw_threshold:
+                if accepted is not None:
+                    break
+                continue
+            nb_edits = 1 if accepted is None else accepted[2] + 1
+            accepted = (edited, score, nb_edits)
+            text = edited
+        print("OK" if accepted else "KO", flush=True)
+        return accepted
+
+    def pad(self, text: str) -> Tuple[str, Dict[str, Any]]:
+        """Pad the text up to target_length characters with passages of documents of
+        other_corpus, the missing length being split at random between a part added
+        before the text and a part added after it.
+
+        Returns the padded text and the padding passages (``before`` and ``after``
+        lists of {doc_id, added} dicts, in reading order).
+        """
+        missing = max(0, self.target_length - len(text))
+        before_length = int(np.random.randint(0, missing + 1))
+        before = self._padding(before_length, from_end=True)
+        after = self._padding(missing - before_length, from_end=False)
+        parts = [p["added"] for p in before] + [text] + [p["added"] for p in after]
+        return " ".join(parts), {"before": before, "after": after}
+
+    def _padding(self, length: int, from_end: bool) -> List[Dict[str, str]]:
+        """Passages of documents of other_corpus of at least length characters in
+        total (empty for a zero length): the end of a document for the part added
+        before the text, the beginning of a document for the part added after it."""
+        passages: List[Dict[str, str]] = []
+        added = 0
+        while added < length:
+            doc = self.other_corpus.sample_doc()
+            passage = doc["text"]
+            if len(passage) > length - added:
+                chunks = chunk_max(passage, length - added)
+                passage = chunks[-1] if from_end else chunks[0]
+            passages.append({"doc_id": doc_id(doc), "added": passage})
+            added += len(passage) + 1  # the passages are joined with spaces
+        return passages[::-1] if from_end else passages
+
+    def add_hyphenation(self, text: str, nb_to_hyphenate: int = 2) -> str:
+        """Hyphenates a few words based on actual linguistic syllable boundaries."""
+        words = text.split()
+
+        # Shuffle words to avoid always picking the first eligible word
+        indices = np.arange(len(words))
+        np.random.shuffle(indices)
+
+        hyphenated_words = 0
+        for idx in indices:
+            word = words[idx]
+
+            # Strip punctuation for cleaner processing
+            clean_word = word.strip('.,!?;:()"')
+            if len(clean_word) < 5:  # Short words rarely wrap
+                continue
+
+            # Get hyphenation positions (e.g., 'hyphenation' -> 'hy-phen-ation')
+            hyphenated_style = self.dic.inserted(clean_word)
+
+            if "-" in hyphenated_style:
+                # Choose a random hyphenation point provided by the dictionary
+                parts = hyphenated_style.split("-")
+                split_idx = np.random.randint(1, len(parts))
+
+                head = "".join(parts[:split_idx])
+                tail = "".join(parts[split_idx:])
+
+                # Randomly decide whether to insert a newline after the hyphen to mimic line breaks in PDFs
+                if random.random() > 0.5:
+                    new_word = f"{head}-{tail}"
+                else:
+                    new_word = f"{head}-\n{tail}"
+
+                # Replace only the specific instance of the word
+                words[idx] = word.replace(clean_word, new_word)
+                hyphenated_words += 1
+
+                if hyphenated_words >= nb_to_hyphenate:
+                    return " ".join(words)
+
+        return text  # Return original if no suitable word found
+
+    def change_casing(self, text: str, nb_to_change: int = 3) -> str:
+        """Randomly changes the casing of a few words in the text: titled words are
+        lower-cased, lower-case words are upper-cased or titled.  Words with no
+        changeable casing (all caps, digits, mixed case) are left alone, and the text is
+        returned unchanged if it has none of the former."""
+        words = text.split()
+        candidates = [i for i, w in enumerate(words) if w.istitle() or w.islower()]
+        if not candidates:
+            return text
+        np.random.shuffle(candidates)
+        for idx in candidates[:nb_to_change]:
+            word = words[idx]
+            if word.istitle():
+                words[idx] = word.lower()
+            elif np.random.rand() < 0.5:
+                words[idx] = word.upper()
+            else:
+                words[idx] = word.title()
+        return " ".join(words)
+
+    def add_boilerplate_segment(self, text: str) -> str:
+        """Add a short boilerplate string at a random position in the text, to mimic
+        text that could have been extracted from a PDF or a crawled web page."""
+        segment = np.random.choice(BOILERPLATE_SEGMENTS)
+        words = text.split()
+        insert_idx = np.random.randint(0, len(words) + 1)
+        words.insert(insert_idx, segment)
+        return " ".join(words)
+
+    def switch_normalisation(self, text: str) -> str:
+        """Switch the normalisation of some unicode characters, such as changing
+        straight quotes to curly quotes, or changing hyphens to en-dashes.
+
+        Only reverse one type of character at a time.
+        """
+        transformations = [
+            (r'"(.*?)"', r"“\1”"),  # Straight quotes to curly quotes
+            (r"“(.*?)”", r'"\1"'),  # Curly quotes to straight quotes
+            (r"'(.*?)'", r"‘\1’"),  # Straight single quotes to curly single quotes
+            (r"‘(.*?)’", r"'\1'"),  # Curly single quotes to straight single quotes
+            (r"'", r"’"),  # ASCII apostrophe to right single quotation mark
+            (r"’", r"'"),  # Right single quotation mark to ASCII apostrophe
+            (r"--", r"—"),  # Double hyphens to em-dash
+            (r"—", r"--"),  # em-dash to double hyphens
+            (r"-", r"–"),  # Hyphens to en-dash
+            (r"–", r"-"),  # En-dash to hyphens
+            (r"\.\.\.", r"…"),  # Three dots to ellipsis
+            (r"…", r"..."),  # Ellipsis to three dots
+            (r"fi", r"ﬁ"),  # fi ligature
+            (r"ﬁ", r"fi"),  # fi ligature expanded
+            (r"fl", r"ﬂ"),  # fl ligature
+            (r"ﬂ", r"fl"),  # fl ligature expanded
+            (r"\(c\)", "©"),  # Copyright symbol
+            (r"©", "(c)"),  # Copyright symbol
+            (r"\(r\)", "®"),  # Registered trademark symbol
+            (r"®", "(r)"),  # Registered trademark symbol
+            (r"\(tm\)", "™"),  # Trademark symbol
+            (r"™", "(tm)"),  # Trademark symbol
+        ]
+
+        order = np.random.permutation(len(transformations))
+        for idx in order:
+            pattern, replacement = transformations[idx]
+            matches = list(re.finditer(pattern, text))
+            if not matches:
+                continue
+
+            match = matches[np.random.randint(len(matches))]
+            replaced = re.sub(pattern, replacement, match.group(0), count=1)
+            return text[: match.start()] + replaced + text[match.end() :]
+
+        return text
+
+
+# ============================================================ negative documents
+
+
+class Paraphraser:
+    """LLM-based rewriting of chunks of text, with a prompt asking to change most of
+    the words (REWRITE_PROMPT).  Instances are callables mapping a list of chunks to
+    the list of their rewrites, computed in a single vLLM batch."""
+
+    def __init__(self, llm_model: str = DEFAULT_LLM, temperature: float = 1.0):
+        import vllm
+
+        # All the chunks of a document are rewritten in one batch of short sequences,
+        # so we let vLLM process many sequences at once
+        self.model = vllm.LLM(
+            model=llm_model,
+            max_num_batched_tokens=8192,
+            max_model_len=3000,
+            max_num_seqs=64,
+            gpu_memory_utilization=0.80,
+            tensor_parallel_size=1,
+        )
+        self.sampling_params = vllm.SamplingParams(
+            temperature=temperature, top_p=0.8, top_k=50, max_tokens=600, n=1
+        )
+
+    def __call__(self, chunks: List[str]) -> List[str]:
+        """Rewrite the chunks.  A chunk whose rewrite is implausibly short or long
+        (a sign that the model did not follow the instructions) is returned
+        unchanged."""
+        if not chunks:
+            return []
+        conversations = [
+            [{"role": "user", "content": REWRITE_PROMPT.format(text=chunk)}]
+            for chunk in chunks
+        ]
+        # The outputs are returned in the same order as the inputs
+        outputs = self.model.chat(
+            conversations,
+            self.sampling_params,
+            chat_template_kwargs={"enable_thinking": False},
+        )
+        rewrites = []
+        for chunk, output in zip(chunks, outputs):
+            response = output.outputs[0].text.strip()
+            if len(response) < len(chunk) * 0.3:
+                print("WARNING: rewritten chunk is too short, keeping the original chunk.")
+                rewrites.append(chunk)
+            elif len(response) > len(chunk) * 2.5:
+                print("WARNING: rewritten chunk is too long, keeping the original chunk.")
+                rewrites.append(chunk)
+            else:
+                rewrites.append(response)
+        return rewrites
+
+
+class NegativeGenerator:
+    """Generator of negative test documents: corpus documents rewritten until they no
+    longer share any segment with the original, according to the oracle."""
+
+    def __init__(
+        self,
+        corpus: Corpus,
+        paraphrase: Callable[[List[str]], List[str]],
+        sw_threshold: float = 200,
+        chunk_size: int = 300,
+        max_rounds: int = 5,
+    ):
+        """Initialize the generator.
+
+        Args:
+            corpus: corpus the documents are taken from.
+            paraphrase: function mapping a list of chunks to their rewrites (typically
+                a Paraphraser).
+            sw_threshold: Smith-Waterman score the rewritten document must stay below.
+            chunk_size: maximum size (in characters) of the chunks that are shuffled
+                and rewritten.
+            max_rounds: maximum number of rewriting rounds of a document.
+        """
+        self.corpus = corpus
+        self.paraphrase = paraphrase
+        self.sw_threshold = sw_threshold
+        self.chunk_size = chunk_size
+        self.max_rounds = max_rounds
+        self.aligner = oracle.LocalAligner()
+
+    def sample(self) -> dict:
+        """Generate one negative test document: a random corpus document rewritten (see
+        rewrite) in up to max_rounds rounds, until its Smith-Waterman score with the
+        original document falls below sw_threshold.
+
+        Each corpus document is used at most once.  Raises RuntimeError if the score
+        is still above the threshold after max_rounds rounds (the document is then
+        skipped by the caller).
+        """
+        doc = self.corpus.sample_doc(replace=False)
+        print("Working on document", doc_id(doc), flush=True)
+        # The aligner caches every alignment it computes; a long job would otherwise
+        # keep all the previous documents in memory.
+        self.aligner.cache.clear()
+
+        source = normalise_whitespace(doc["text"])
+        text = source
+        for nb_rounds in range(1, self.max_rounds + 1):
+            text = self.rewrite(text)
+            score = self.aligner.get_largest_region_score(source, text)
+            print("Round %i: SW score %.1f" % (nb_rounds, score), flush=True)
+            if score < self.sw_threshold:
+                break
+        else:
+            raise RuntimeError(
+                "Document %s still above threshold after %i rounds, giving up."
+                % (doc_id(doc), self.max_rounds)
+            )
+
+        return {
+            "id": test_doc_id(doc_id(doc), NEGATIVE),
+            "text": text,
+            "type": NEGATIVE,
+            "source_doc_id": doc_id(doc),
+            "source_text": doc["text"],
+            "oracle_score": score,
+            "ngram_overlap": word_ngram_overlap(source, text),
+            "nb_rounds": nb_rounds,
+        }
+
+    def rewrite(self, text: str) -> str:
+        """One rewriting round: split the text into chunks of at most chunk_size
+        characters (at sentence boundaries), shuffle them, and rewrite each of them with
+        the paraphrase function."""
+        chunks = chunk_max(text, max_chunk_size=self.chunk_size)
+        np.random.shuffle(chunks)
+        print("Rewriting %i chunks" % len(chunks), flush=True)
+        return normalise_whitespace(" ".join(self.paraphrase(chunks)))
+
+
+# ===================================================================== text utils
+
+# Boundary patterns used to split a text into units, from strongest to weakest: sentence
+# boundaries, then "soft" boundaries (clause punctuation, table cell separators, newlines),
+# then plain whitespace. Weaker patterns are only used when the stronger ones do not yield
+# enough units (e.g. for flattened tables, formulas or reference lists without sentences).
+_UNIT_BOUNDARIES = [
+    r"(?<=[.!?]) +",
+    r"(?<=[.!?,;:|]) +|\s*\n\s*",
+    r"\s+",
+]
+
+
+def normalise_whitespace(text: str) -> str:
+    """Collapse all whitespace (including line breaks) into single spaces."""
+    return re.sub(r"\s+", " ", text).strip()
+
+
+def split_units(
+    text: str, min_units: int = 2, max_unit_size: Optional[int] = None
+) -> List[str]:
+    """Split the input text into non-empty units, preferably at sentence boundaries.
+
+    If the sentence-level split yields fewer than min_units units, or if some units are
+    longer than max_unit_size (when specified), those units are further split using
+    progressively weaker boundaries (clause punctuation, cell separators, whitespace).
+    Units that already satisfy the constraints are left untouched, so regular prose keeps
+    its sentence-level granularity.
+    """
+    units = [text] if text else []
+    for pattern in _UNIT_BOUNDARIES:
+        too_few = len(units) < min_units
+        new_units = []
+        for unit in units:
+            oversized = max_unit_size is not None and len(unit) > max_unit_size
+            if too_few or oversized:
+                new_units.extend(u for u in re.split(pattern, unit) if u)
+            else:
+                new_units.append(unit)
+        units = new_units
+        if len(units) >= min_units and (
+            max_unit_size is None or all(len(u) <= max_unit_size for u in units)
+        ):
+            break
+    return units
+
+
+def chunk_max(text: str, max_chunk_size: int = 300) -> List[str]:
+    """Split the input text into chunks of at most max_chunk_size characters (except
+    for single words longer than that), cutting at sentence boundaries when possible."""
+    sentences = split_units(text, max_unit_size=max_chunk_size)
+    chunks = []
+    current_chunk = ""
+    for sentence in sentences:
+        new_chunk = current_chunk + " " + sentence if current_chunk else sentence
+        if current_chunk and len(new_chunk) > max_chunk_size:
+            chunks.append(current_chunk.strip())
+            current_chunk = sentence
+        else:
+            current_chunk = new_chunk
+
+    if current_chunk:
+        chunks.append(current_chunk.strip())
+
+    return chunks
+
+
+def word_ngram_overlap(source_text: str, edited_text: str, n: int = 5) -> float:
+    """Fraction of the word n-grams of the edited text which also occur in the source
+    text (0 if the edited text has fewer than n words). This is a cheap diagnostic of
+    how much of the original wording a negative test document retains, independently
+    of the oracle alignment score."""
+    source_words = source_text.split()
+    edited_words = edited_text.split()
+    if len(edited_words) < n:
+        return 0.0
+    source_ngrams = {
+        tuple(source_words[i : i + n]) for i in range(len(source_words) - n + 1)
+    }
+    edited_ngrams = [
+        tuple(edited_words[i : i + n]) for i in range(len(edited_words) - n + 1)
+    ]
+    return sum(1 for ng in edited_ngrams if ng in source_ngrams) / len(edited_ngrams)
+
+
+# ===================================================================== pipeline
+#
+# Building the test documents goes through four steps, each writing one JSONL file:
+#
+#   sample_corpus          corpus file(s) ---------------> corpus_sample.jsonl
+#   generate_negatives     corpus_sample ----------------> negatives.jsonl
+#   generate_positives     corpus_sample + out-of-corpus -> positives.jsonl
+#   merge_test_documents   positives + negatives --------> test_documents.jsonl
+#
+# build_test_documents chains them.  The generation steps append to their output file
+# under a file lock and stop once it holds nb_docs lines, so that several jobs can
+# fill the same file concurrently and an interrupted run can simply be restarted.
+
+CORPUS_SUFFIXES = (".jsonl", ".jsonl.gz", ".jsonl.zst")
+
+# Fields of the generated test documents that are only useful for debugging and are
+# dropped from the merged file unless requested
+BULKY_FIELDS = ("source_text", "before", "after")
+
+
+def _list_corpus_files(corpus: Union[str, Iterable[str]]) -> List[str]:
+    """Resolve a corpus specification (a corpus file, a directory of corpus files, or
+    a collection of files and directories) to a sorted list of corpus files."""
+    if isinstance(corpus, str):
+        corpus = [corpus]
+    files: List[str] = []
+    for entry in corpus:
+        if os.path.isdir(entry):
+            found = utils.get_filtered_files(entry, file_suffixes=CORPUS_SUFFIXES)
+            if not found:
+                raise ValueError(f"No {'/'.join(CORPUS_SUFFIXES)} files in {entry}")
+            files.extend(found)
+        elif os.path.isfile(entry):
+            if not entry.endswith(CORPUS_SUFFIXES):
+                raise ValueError(f"Unsupported corpus file format: {entry}")
+            files.append(entry)
+        else:
+            raise FileNotFoundError(entry)
+    return sorted(dict.fromkeys(files))
+
+
+def _stream_corpus_file(corpus_file: str, **kwargs) -> Iterable[dict]:
+    if corpus_file.endswith(".zst"):
+        return utils.stream_json_zst(corpus_file, **kwargs)
+    return utils.stream_jsonl(corpus_file, **kwargs)
+
+
+def count_lines(path: str) -> int:
+    """Number of non-empty lines of a file (0 if it does not exist)."""
+    if not os.path.exists(path):
+        return 0
+    with open(path, "rb") as f:
+        return sum(1 for line in f if line.strip())
+
+
+def median_text_length(jsonl_path: str) -> int:
+    """Median length (in characters) of the ``text`` field of the documents of a JSONL
+    file, typically used to pad the positives to the length of the negatives."""
+    lengths = []
+    with open(jsonl_path, "rb") as f:
+        for line in f:
+            if line.strip():
+                lengths.append(len(orjson.loads(line)["text"]))
+    if not lengths:
+        raise ValueError(f"{jsonl_path} is empty")
+    return int(np.median(lengths))
+
+
+def _append_until(
+    output_path: str,
+    nb_docs: Optional[int],
+    make_doc: Callable[[], Optional[dict]],
+    overwrite: bool = False,
+) -> str:
+    """Call make_doc repeatedly and append its results to output_path (one JSON
+    object per line) until the file holds at least nb_docs lines.
+
+    The file may already contain documents (from a previous or a concurrent job): the
+    line count is taken under a file lock after every write, so several processes can
+    safely fill the same file.  A document whose ``source_doc_id`` is already in the
+    file (a concurrent job drew the same source document) is dropped, so that the ids
+    of the test documents stay unique.  With nb_docs=None, the loop runs until the
+    process is killed.  Documents returned as None are skipped, and exceptions raised
+    by make_doc are logged and skipped so that a single pathological document does
+    not bring down a long job, except CorpusExhausted which ends the loop (with a
+    warning if the file is still short).  Returns output_path.
+    """
+    if overwrite and os.path.exists(output_path):
+        os.remove(output_path)
+    os.makedirs(os.path.dirname(os.path.abspath(output_path)), exist_ok=True)
+    lock = filelock.FileLock(f"{output_path}.lock")
+
+    with lock:
+        nb_done = count_lines(output_path)
+    if nb_docs is not None and nb_done >= nb_docs:
+        print(f"{output_path} already holds {nb_done} test documents, nothing to do")
+        return output_path
+
+    print(f"Appending test documents to {output_path} ({nb_done} present)", flush=True)
+    while True:
+        try:
+            doc = make_doc()
+        except CorpusExhausted as e:
+            print(f"WARNING: stopping at {nb_done} test documents, {e}", flush=True)
+            return output_path
+        except Exception as e:
+            print(f"Error while generating test document, skipping: {e}", flush=True)
+            continue
+        if doc is None:
+            continue
+        with lock:
+            source_id = doc.get("source_doc_id")
+            if source_id is not None and source_id in used_source_ids(output_path):
+                print(f"Source document {source_id} already used by another job, skipping", flush=True)
+                continue
+            with open(output_path, "ab") as f:
+                f.write(orjson.dumps(doc))
+                f.write(b"\n")
+            nb_done = count_lines(output_path)
+        print(f"DONE ({nb_done} test documents in {output_path})", flush=True)
+        if nb_docs is not None and nb_done >= nb_docs:
+            print(f"Reached {nb_docs} test documents in {output_path}")
+            return output_path
+
+
+def sample_corpus(
+    corpus: Union[str, Iterable[str]],
+    nb_docs: int,
+    output_path: str,
+    skip_prob: float = 0.9,
+    min_length: int = 3_000,
+    max_length: int = 15_000,
+) -> str:
+    """Step 1: write nb_docs documents of a corpus to output_path (JSONL, one document
+    per line, with normalised ``id`` and ``text`` fields).
+
+    The corpus files are too large for true random sampling, so each file is read from
+    the start with a high skip probability and left as soon as its share (nb_docs split
+    evenly over the files) has been collected.  The sample is thus drawn from roughly
+    the first share/(1-skip_prob) documents of every file.
+
+    Args:
+        corpus: a corpus file (.jsonl, .jsonl.gz or .jsonl.zst), a directory of such
+            files, or a collection of files and directories.
+        nb_docs: number of documents to sample.
+        output_path: destination JSONL file (overwritten).
+        skip_prob: probability of skipping a document while reading the corpus.
+        min_length, max_length: length bounds (in characters) of the sampled documents
+            (the positives need documents somewhat longer than their SW threshold).
+
+    Returns: output_path.
+    """
+    if nb_docs <= 0:
+        raise ValueError("nb_docs must be positive")
+    if not 0.0 <= skip_prob < 1.0:
+        raise ValueError("skip_prob must be in [0, 1)")
+    corpus_files = _list_corpus_files(corpus)
+
+    # Spread the quota evenly, giving the remainder to the first files
+    base, extra = divmod(nb_docs, len(corpus_files))
+    quotas = [base + (1 if i < extra else 0) for i in range(len(corpus_files))]
+    for corpus_file, quota in zip(corpus_files, quotas):
+        print(f"Sampling {quota:,} documents from {corpus_file}", flush=True)
+
+    # Written to a temporary file first, so that a job reading output_path never
+    # sees a partial sample (e.g. after a crash, or from a concurrent job)
+    count = 0
+    progress_bar = tqdm.tqdm(total=nb_docs, desc="Sampling documents", unit="doc")
+    with open(f"{output_path}.tmp", "w", encoding="utf-8") as f:
+        for corpus_file, quota in zip(corpus_files, quotas):
+            if quota == 0:
+                break  # quotas are non-increasing, so the remaining ones are 0 too
+            stream = _stream_corpus_file(
+                corpus_file,
+                skip_prob=skip_prob,
+                min_length=min_length,
+                max_length=max_length,
+                max_nb=quota,
+            )
+            for doc in stream:
+                f.write(orjson.dumps(doc).decode("utf-8"))
+                f.write("\n")
+                count += 1
+                progress_bar.update(1)
+    progress_bar.close()
+    os.replace(f"{output_path}.tmp", output_path)
+    if count < nb_docs:
+        print(
+            f"WARNING: only {count:,} of the requested {nb_docs:,} documents could be "
+            "sampled (corpus too small for the length bounds and skip probability)"
+        )
+    print(f"Wrote {count:,} documents to {output_path}")
+    return output_path
+
+
+def generate_negatives(
+    corpus_sample: str,
+    output_path: str,
+    nb_docs: Optional[int] = 1000,
+    sw_threshold: float = 200,
+    llm_model: str = DEFAULT_LLM,
+    max_rounds: int = 5,
+    overwrite: bool = False,
+) -> str:
+    """Step 2: generate negative test documents from the documents of corpus_sample
+    and append them to output_path until it holds nb_docs lines.
+
+    Each negative is a document of the sample whose chunks are shuffled and rewritten
+    by the LLM (see NegativeGenerator), in as many rounds as needed for its largest
+    Smith-Waterman alignment with the original to fall below sw_threshold.  Documents
+    already used as sources in output_path are not used again.
+
+    Args:
+        corpus_sample: JSONL file of corpus documents (see sample_corpus).
+        output_path: destination JSONL file, appended to (see _append_until).
+        nb_docs: number of lines output_path should hold at the end (None: run until
+            killed).
+        sw_threshold: Smith-Waterman score the negatives must stay below.
+        llm_model: LLM used for the rewriting (see Paraphraser).
+        max_rounds: maximum number of rewriting rounds of a document.
+        overwrite: delete output_path first instead of appending to it.
+
+    Each line has the fields ``id``, ``text``, ``type`` ("negative"),
+    ``source_doc_id``, ``source_text``, ``oracle_score``, ``ngram_overlap`` and
+    ``nb_rounds``.  Returns output_path.
+    """
+    if nb_docs is not None and not overwrite and count_lines(output_path) >= nb_docs:
+        print(f"{output_path} already holds {nb_docs} test documents, nothing to do")
+        return output_path
+
+    generator = NegativeGenerator(
+        Corpus(corpus_sample, exclude_ids=() if overwrite else used_source_ids(output_path)),
+        paraphrase=Paraphraser(llm_model),
+        sw_threshold=sw_threshold,
+        max_rounds=max_rounds,
+    )
+    return _append_until(output_path, nb_docs, generator.sample, overwrite)
+
+
+def generate_positives(
+    corpus_sample: str,
+    out_of_corpus_sample: str,
+    output_path: str,
+    nb_docs: Optional[int] = 1000,
+    sw_threshold: float = 2000,
+    target_length: Union[int, str, None] = None,
+    overwrite: bool = False,
+) -> str:
+    """Step 3: generate positive test documents from the documents of corpus_sample
+    and append them to output_path until it holds nb_docs lines.
+
+    Each positive is a passage of a document of the sample, edited (hyphenation,
+    casing, boilerplate, unicode normalisation, see PositiveGenerator) while still
+    sharing a segment of Smith-Waterman score at least sw_threshold with the original,
+    then padded with texts of out_of_corpus_sample up to target_length.  Documents
+    already used as sources in output_path are not used again.
+
+    Args:
+        corpus_sample: JSONL file of corpus documents (see sample_corpus).
+        out_of_corpus_sample: JSONL file of documents that are *not* in the indexed
+            corpus, used for padding.
+        output_path: destination JSONL file, appended to (see _append_until).
+        nb_docs: number of lines output_path should hold at the end (None: run until
+            killed).
+        sw_threshold: minimum Smith-Waterman score of the shared segment.
+        target_length: length (in characters) the positives are padded to.  An int is
+            used as is; a path to a JSONL file of test documents (typically the
+            negatives) means "the median text length of that file", so that the
+            positives have the same length as the negatives; None disables padding.
+        overwrite: delete output_path first instead of appending to it.
+
+    Each line has the fields ``id``, ``text``, ``type`` ("positive"),
+    ``source_doc_id``, ``source_text``, ``oracle_score``, ``fragment_length``,
+    ``nb_edits`` and the padding passages in ``before`` / ``after``.  Returns
+    output_path.
+    """
+    if nb_docs is not None and not overwrite and count_lines(output_path) >= nb_docs:
+        print(f"{output_path} already holds {nb_docs} test documents, nothing to do")
+        return output_path
+
+    if isinstance(target_length, str):
+        target_length = median_text_length(target_length)
+        print(f"Target length of the positives (median of the negatives): {target_length}")
+    elif target_length is None:
+        target_length = 0
+
+    generator = PositiveGenerator(
+        corpus=Corpus(corpus_sample, exclude_ids=() if overwrite else used_source_ids(output_path)),
+        other_corpus=Corpus(out_of_corpus_sample),
+        sw_threshold=sw_threshold,
+        target_length=target_length,
+    )
+    return _append_until(output_path, nb_docs, generator.sample, overwrite)
+
+
+def merge_test_documents(
+    positives_path: str,
+    negatives_path: str,
+    output_path: str,
+    nb_docs: int,
+    seed: Optional[int] = None,
+    keep_source_texts: bool = False,
+) -> str:
+    """Step 4: write a shuffled file of nb_docs test documents, half positives and
+    half negatives, drawn from the two JSONL files.
+
+    The documents are drawn without replacement (an error is raised when a file is
+    too short, since the ids of the test documents must be unique).  Their ``type``
+    is set from the file they come from, and the bulky debugging fields (source_text,
+    before, after) are dropped unless keep_source_texts is True.  The file is written
+    under a lock, and left untouched if it already holds nb_docs documents (several
+    jobs building the same test documents all end with this step).
+
+    Args:
+        positives_path: JSONL file of positive test documents (see generate_positives).
+        negatives_path: JSONL file of negative test documents (see generate_negatives).
+        output_path: destination JSONL file of the test documents.
+        nb_docs: total number of test documents; with an odd number, the extra
+            document is a positive.
+        seed: optional random seed for reproducibility.
+        keep_source_texts: whether to keep the bulky debugging fields.
+
+    Returns: output_path.
+    """
+    nb_neg = nb_docs // 2
+    nb_pos = nb_docs - nb_neg
+    with filelock.FileLock(f"{output_path}.lock"):
+        if count_lines(output_path) >= nb_docs:
+            print(f"{output_path} already holds {nb_docs} test documents, nothing to do")
+            return output_path
+        rng = random.Random(seed)
+        docs = _draw_documents(positives_path, nb_pos, POSITIVE, rng, keep_source_texts)
+        docs += _draw_documents(negatives_path, nb_neg, NEGATIVE, rng, keep_source_texts)
+        rng.shuffle(docs)
+        with open(f"{output_path}.tmp", "wb") as f:
+            for doc in docs:
+                f.write(orjson.dumps(doc))
+                f.write(b"\n")
+        os.replace(f"{output_path}.tmp", output_path)
+    print(f"Wrote {nb_pos} positives and {nb_neg} negatives to {output_path}")
+    return output_path
+
+
+def _draw_documents(
+    path: str, n: int, label: str, rng: random.Random, keep_source_texts: bool
+) -> List[dict]:
+    with open(path, "rb") as f:
+        lines = [line for line in f if line.strip()]
+    if not lines:
+        raise ValueError(f"{path} is empty")
+    if n > len(lines):
+        raise ValueError(f"{path} has only {len(lines)} test documents but {n} requested")
+    docs = []
+    for line in rng.sample(lines, n):
+        doc = orjson.loads(line)
+        if not keep_source_texts:
+            doc = {k: v for k, v in doc.items() if k not in BULKY_FIELDS}
+        doc["type"] = label
+        if label == POSITIVE and doc.get("source_doc_id") is None:
+            raise ValueError(f"positive test document in {path} lacks a 'source_doc_id'")
+        docs.append(doc)
+    return docs

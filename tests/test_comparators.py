@@ -28,7 +28,7 @@ from deja_lu.comparators import (
     shared_pairs,
 )
 from deja_lu.index_builder import build_index
-from deja_lu.indexes import FORWARD_DTYPE, ForwardIndex
+from deja_lu.indexes import FORWARD_DTYPE, ForwardIndex, doc_name_order, encode_doc_names
 
 COMPARATORS = [NbSharedFingerprintsComparator, FingerprintChainComparator]
 
@@ -64,6 +64,11 @@ def test_shared_fingerprints_and_pairs_match_brute_force(seed):
     assert len(got) == len(expected)
     assert set(got) == expected
     assert p1.dtype == p2.dtype == np.int64
+
+    # min_shared counts distinct shared fingerprints: all rows up to it, none beyond.
+    n_shared = len(np.intersect1d(fp1, fp2))
+    assert shared_pairs(fp1, pos1, fp2, pos2, n_shared)[0].tolist() == fp.tolist()
+    assert len(shared_pairs(fp1, pos1, fp2, pos2, n_shared + 0.5)[0]) == 0
 
 
 def test_shared_kernels_on_empty_and_disjoint_inputs():
@@ -145,7 +150,7 @@ def test_largest_cluster_weight_counts_each_fingerprint_once_per_cluster():
 def small_dir(tmp_path_factory):
     root = tmp_path_factory.mktemp("small")
     corpus = write_corpus(root / "corpus.jsonl", SMALL_DOCS)
-    build_index(corpus, str(root / "index"), LENGTH, WINDOW, n_workers=1, heads=K_SMALL, partial=True).close()
+    build_index(corpus, str(root / "index"), LENGTH, WINDOW, n_workers=1, nb_heads=K_SMALL, compact_index=False).close()
     return str(root / "index")
 
 
@@ -286,14 +291,17 @@ def positions_index(path):
         "split": np.concatenate([np.arange(10), np.arange(10) + 500]),
         "scattered": np.arange(N_FP) * 100,
     }
+    # ForwardIndex.save wants the documents in doc id order (by name hash).
+    encoded = encode_doc_names(list(layouts))
+    names = [encoded[i].decode("utf-8") for i in doc_name_order(encoded)]
     entries, bounds = [], [0]
-    for pos in layouts.values():
-        entries.extend(zip(range(N_FP), pos.tolist()))
+    for name in names:
+        entries.extend(zip(range(N_FP), layouts[name].tolist()))
         bounds.append(len(entries))
     ForwardIndex.save(
         path,
         meta=W.to_metadata(),
-        doc_names=list(layouts),
+        doc_names=names,
         fingerprints=(np.arange(N_FP, dtype=np.uint64) + 1) * 1000,
         forward_bounds=np.array(bounds, dtype=np.uint64),
         forward_entries=np.array(entries, dtype=FORWARD_DTYPE),
@@ -391,8 +399,11 @@ def test_chains_report_spans_in_both_documents(positions):
 def test_chains_on_the_small_corpus(small):
     chain = FingerprintChainComparator(small)
     docs = dict(SMALL_DOCS)
-    # The passage: one chain per pair of copies, inside the known offsets.
+    # The passage: one chain per pair of copies, inside the known offsets.  The
+    # twins share the whole document, not just the passage: checked separately.
     for a, b in itertools.combinations(sorted(PASSAGE_OFFSETS), 2):
+        if {a, b} == {"orig", "twin"}:
+            continue
         chains = chain.chains(a, b, SHORT)
         assert len(chains) == 1, (a, b)
         (c,) = chains
