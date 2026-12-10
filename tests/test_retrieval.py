@@ -60,8 +60,9 @@ def build_small_corpus():
 
 
 SMALL_DOCS, PASSAGE = build_small_corpus()
-PASSAGE_OFFSETS = {"orig": 60, "twin": 60, "quote-a": 20, "quote-b": 90, "quote-c": 0}
+PASSAGE_OFFSETS = {"orig": 60, "twin": 60, "quote-a": 20, "quote-b": 90, "quote-c": 0}  # in tokens
 UNRELATED = {"solo-1", "solo-2", "dokument-ø"}
+CHARS_PER_TOKEN = 7  # a pseudo-word "w00000" and its space: character offset = 7 * token index
 
 
 def write_corpus(path, docs):
@@ -183,6 +184,7 @@ def test_whole_document_query_matches_itself_exactly(small):
         entries = small.forward(small.doc_id(name))
         assert small.fingerprints[entries["fp"]].tolist() == fps.tolist(), name
         assert entries["position"].tolist() == positions.tolist(), name
+        assert np.all(positions % CHARS_PER_TOKEN == 0) and positions[-1] < len(tokens) * CHARS_PER_TOKEN
         counts = candidates(small, tokens)
         assert counts[name] == len(np.unique(fps)), name
         if name in UNRELATED:

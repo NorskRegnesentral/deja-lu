@@ -11,6 +11,10 @@
 
     deja_lu.run_clustering("my_index", "my_edges")    # text-reuse edges of the corpus
     edges = deja_lu.read_edges("my_edges")
+
+    extractor = deja_lu.FeatureExtractor("nob_Latn", lid="openlid-v3.bin", webgraph="webgraph.npz")
+    extractor.extract_feats("clusters.jsonl", ["corpus.jsonl.zst"], "my_feats")   # source features
+    feats = list(deja_lu.read_features("my_feats"))
 """
 
 from importlib import import_module
@@ -27,8 +31,11 @@ _LAZY_ATTRS = {
     "ClusteringParams": ".clustering",
     "run_clustering": ".clustering",
     "read_edges": ".clustering",
+    "FeatureExtractor": ".feature_extractor",
+    "WebGraph": ".feature_extractor",
+    "read_features": ".feature_extractor",
 }
-_SUBMODULES = ("clustering", "comparators", "index_builder", "indexes", "utils", "winnower")
+_SUBMODULES = ("clustering", "comparators", "feature_extractor", "index_builder", "indexes", "utils", "winnower")
 
 __all__ = [*_LAZY_ATTRS, *_SUBMODULES]
 

@@ -438,7 +438,7 @@ def test_documents_longer_than_the_position_limit_are_truncated(tmp_path, capsys
     positions = np.array([0, MAX_POSITION - 1, MAX_POSITION, MAX_POSITION + 1], dtype=np.int32)
     assert buffer.add_fingerprints("long", fps, positions)
     assert buffer.add_fingerprints("short", fps[:1], positions[:1])
-    assert "more than" in capsys.readouterr().out
+    assert "longer than" in capsys.readouterr().out
     assert buffer.size == 4
     buffer.save(str(tmp_path / "shard"))
     index = ForwardIndex(str(tmp_path / "shard"))

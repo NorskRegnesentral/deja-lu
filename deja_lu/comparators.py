@@ -16,6 +16,9 @@ Two comparators share the same interface and the same probability model:
   position_offset)`` space with the rectangle method (axis-aligned thresholds), so
   that scattered coincidental matches do not add up to a passage.
 
+Positions are character offsets (see ``indexes.py``): the thresholds of the chain
+comparator and the spans it reports are in characters.
+
 Both expose ``compare(name1, name2, min_fragment_length)`` (external document
 names) and ``_compare(doc_id1, doc_id2, min_fragment_length)`` (internal ids),
 returning the probability that the two documents share a passage of at least
@@ -41,21 +44,33 @@ from .indexes import ForwardIndex
 
 # Average number of characters per word (including trailing space) for typical
 # English text.  This is the size of one k-gram sliding step and is used to
-# convert a fragment length in characters to an expected fingerprint count.
+# convert a fragment length in characters to an expected fingerprint count, and
+# word-based distances (clustering thresholds, k-gram length) to characters.
 _AVG_CHARS_PER_WORD: float = 5.5
 
-Prepared = Tuple[np.ndarray, np.ndarray]  # (fingerprint ids, positions), sorted by id
+# Default clustering thresholds of FingerprintChainComparator, in characters: a
+# gap of about 20 words between consecutive matches is bridged, and a local
+# insertion or deletion of about 12 words keeps the alignment.
+DEFAULT_POSITION_THRESHOLD = 110
+DEFAULT_OFFSET_THRESHOLD = 65
+
+# A document ready for comparison: its fingerprint ids and their positions, both
+# ordered by fingerprint id, plus its positions in increasing order.
+Prepared = Tuple[np.ndarray, np.ndarray, np.ndarray]
 
 # One passage found by FingerprintChainComparator.chains: its score, its number of
-# distinct fingerprints and its token span in each document (end exclusive).
+# distinct fingerprints and its span in each document, in characters.  A span runs
+# from the first character of the first matched k-gram to ``approx_end``
+# (exclusive), an estimate of where the last matched k-gram ends: see
+# ``approximate_ends``.
 CHAIN_DTYPE = np.dtype(
     [
         ("weight", np.float32),
         ("n_fingerprints", np.uint32),
         ("start1", np.uint32),
-        ("end1", np.uint32),
+        ("approx_end1", np.uint32),
         ("start2", np.uint32),
-        ("end2", np.uint32),
+        ("approx_end2", np.uint32),
     ]
 )
 
@@ -162,10 +177,13 @@ class _BaseComparator(ABC):
 
     @staticmethod
     def prepare(entries: np.ndarray) -> Prepared:
-        """``(fp, position)`` arrays of a document's forward entries, sorted by fingerprint id."""
+        """A document's forward entries as the ``(fp, position, sorted_positions)``
+        arrays of a :data:`Prepared` document: ids and positions sorted by
+        fingerprint id, plus the positions in increasing order."""
         fp = entries["fp"]
         order = np.argsort(fp, kind="stable")
-        return fp[order], entries["position"][order].astype(np.int64)
+        positions = entries["position"].astype(np.int64)
+        return fp[order], positions[order], np.sort(positions)
 
 
     @abstractmethod
@@ -284,9 +302,13 @@ class FingerprintChainComparator(_BaseComparator):
     dispersion : float
         See :class:`_BaseComparator` (default: 0.5).
     position_threshold : int
-        Maximum difference in first-document position between neighbours (default: 30).
+        Maximum difference in first-document position between neighbours, in
+        characters: the longest gap without a shared fingerprint that a passage
+        survives (default: 110, about 20 words).
     offset_threshold : int
-        Maximum difference in position offset between neighbours (default: 30).
+        Maximum difference in position offset between neighbours, in characters:
+        the longest insertion or deletion between two consecutive matches that
+        keeps them aligned (default: 65, about 12 words).
     min_cluster_size : int
         Minimum number of matched position pairs for a cluster to be kept;
         repeated fingerprints can contribute multiple pairs.  Smaller clusters
@@ -299,8 +321,8 @@ class FingerprintChainComparator(_BaseComparator):
         index: Union[str, ForwardIndex],
         rarity_weighted: bool = False,
         dispersion: float = 0.5,
-        position_threshold: int = 30,
-        offset_threshold: int = 30,
+        position_threshold: int = DEFAULT_POSITION_THRESHOLD,
+        offset_threshold: int = DEFAULT_OFFSET_THRESHOLD,
         min_cluster_size: int = 5,
     ):
         super().__init__(index, rarity_weighted=rarity_weighted, dispersion=dispersion)
@@ -325,7 +347,8 @@ class FingerprintChainComparator(_BaseComparator):
 
         A passage is a cluster of shared fingerprints whose weight gives at least
         ``min_probability`` for ``min_fragment_length`` characters (see
-        :meth:`min_score`); its spans are token positions, end exclusive.
+        :meth:`min_score`); its spans are character offsets, ``[start, approx_end)``
+        (see :data:`CHAIN_DTYPE` and :func:`approximate_ends`).
         """
         return self._chains(self.index.doc_id(name1), self.index.doc_id(name2), min_fragment_length, min_probability)
 
@@ -381,15 +404,43 @@ class FingerprintChainComparator(_BaseComparator):
         chains = np.empty(len(weight), dtype=CHAIN_DTYPE)
         chains["weight"] = weight
         chains["n_fingerprints"] = n_fp
-        k = self.index_metadata["length"]  # a k-gram at position p covers tokens p .. p + k - 1
-        chains["start1"], chains["end1"] = lo1, hi1 + k
-        chains["start2"], chains["end2"] = lo2, hi2 + k
+        k, w = self.index_metadata["length"], self.index_metadata["window_size"]
+        chains["start1"], chains["approx_end1"] = lo1, approximate_ends(hi1, doc1[2], k, w)
+        chains["start2"], chains["approx_end2"] = lo2, approximate_ends(hi2, doc2[2], k, w)
         return chains
 
     @staticmethod
     def _filter_chains(chains: np.ndarray, threshold: float) -> np.ndarray:
         kept = chains[chains["weight"] >= threshold]
         return kept[np.argsort(kept["start1"], kind="stable")]
+
+
+def approximate_ends(last_starts: np.ndarray, sorted_positions: np.ndarray, k: int, w: int) -> np.ndarray:
+    """Estimated end (exclusive character offset) of chains whose last matched
+    k-gram starts at ``last_starts``, in a document whose fingerprint positions are
+    ``sorted_positions`` (increasing).
+
+    The index stores where a k-gram starts, not where it ends.  The end of a chain
+    is estimated by the start of the document's next fingerprint: winnowing keeps
+    at least one k-gram in every window of ``w``, so when every fingerprint of the
+    document is there, the next one starts within ``w`` tokens, about where the
+    last k-gram (``k`` tokens) ends.  But a compact index (``min_df >= 2``) has
+    dropped the fingerprints found in one document, which is most of what follows
+    a shared passage, and the next fingerprint left may lie far away or not exist:
+    one further than ``(k + w)`` average words is ignored, and the end is then
+    the last start plus the average length of a k-gram (``k`` words of
+    :data:`_AVG_CHARS_PER_WORD` characters).
+    """
+    last_starts = np.asarray(last_starts, dtype=np.int64)
+    sorted_positions = np.asarray(sorted_positions, dtype=np.int64)
+    typical = last_starts + int(round(k * _AVG_CHARS_PER_WORD))
+    if not len(sorted_positions) or not len(last_starts):
+        return typical
+    following = np.searchsorted(sorted_positions, last_starts, side="right")
+    has_next = following < len(sorted_positions)
+    next_start = sorted_positions[np.minimum(following, len(sorted_positions) - 1)]
+    near = has_next & (next_start - last_starts <= int(round((k + w) * _AVG_CHARS_PER_WORD)))
+    return np.where(near, next_start, typical)
 
 
 class RarityWeighting:

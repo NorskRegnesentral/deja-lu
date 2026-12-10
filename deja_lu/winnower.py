@@ -14,7 +14,14 @@ import numpy as np
 from numba import njit
 
 HASH_METHOD = "polynomial64-fmix64"
+# What the position of a fingerprint is: the character offset, in the original
+# document string, of the first token of its k-gram.  Recorded in the index
+# metadata so that an index built when positions were token indices is refused.
+POSITIONS = "char"
 ROLLING_BASE64 = 0x9E3779B185EBCA87
+
+_TOKEN = re.compile(r"\S+")
+_PUNCTUATION = re.compile(r"[^\w\s]", flags=re.UNICODE)
 
 
 class Winnower:
@@ -63,19 +70,20 @@ class Winnower:
 
         Returns:
             A tuple of two NumPy arrays: (winnowed_fingerprints, winnowed_positions) where
-            winnowed_fingerprints contains the selected fingerprint values and winnowed_positions contains
-            their corresponding positions in the original sequence.
+            winnowed_fingerprints contains the selected fingerprint values and winnowed_positions
+            holds, for each of them, the character offset in ``document`` of the first token
+            of its k-gram (see :meth:`tokenize_with_offsets`).  Positions are increasing.
 
         """
-        tokens = self.tokenize(document)
+        tokens, starts = self.tokenize_with_offsets(document)
 
         fingerprints = self.get_token_fingerprints(tokens)
 
-        winnowed_fingerprints, winnowed_positions = winnow(
+        winnowed_fingerprints, kgram_indexes = winnow(
             fingerprints, self.window_size
         )
 
-        return winnowed_fingerprints, winnowed_positions
+        return winnowed_fingerprints, starts[kgram_indexes]
 
     def get_token_fingerprints(self, tokens: List[str]) -> np.ndarray:
         """Hash every k-gram before winnowing with polynomial64-fmix64."""
@@ -90,6 +98,7 @@ class Winnower:
             "base": self.base,
             "punctuation": self.punctuation,
             "hash_method": HASH_METHOD,
+            "positions": POSITIONS,
         }
 
     @classmethod
@@ -99,6 +108,12 @@ class Winnower:
                 f"Unsupported or missing hash_method: {meta.get('hash_method')!r}. "
                 f"Rebuild indexes and intermediate shards from source using {HASH_METHOD}; "
                 "changing metadata alone cannot convert fingerprints."
+            )
+        if meta.get("positions") != POSITIONS:
+            raise ValueError(
+                f"Unsupported or missing positions: {meta.get('positions')!r} (expected {POSITIONS!r}: "
+                "character offsets).  Indexes built when positions were token indices must be "
+                "rebuilt from source; changing metadata alone cannot convert positions."
             )
         return cls(
             length=meta["length"],
@@ -125,14 +140,32 @@ class Winnower:
         return {doc_id: self.get_winnowed_fingerprints(text) for doc_id, text in batch.items()}
 
     def tokenize(self, document: str) -> List[str]:
-        """Split the document into tokens.
+        """Split the document into tokens (see :meth:`tokenize_with_offsets`)."""
+        return self.tokenize_with_offsets(document)[0]
 
-        Optionally remove punctuation before tokenization.
+    def tokenize_with_offsets(self, document: str) -> Tuple[List[str], np.ndarray]:
+        """Split the document into tokens, with the character offset of each.
+
+        Tokens are the maximal runs of non-whitespace characters; unless
+        ``punctuation`` is set, the punctuation (non-word characters) inside each run
+        is removed and runs made only of punctuation are dropped.  The offset of a
+        token is the index in ``document`` of the first character of its run,
+        punctuation included.
+
+        Returns:
+            The list of tokens and an int64 array of their offsets, increasing.
         """
-        if not self.punctuation:
-            document = re.sub(r"[^\w\s]", "", document, flags=re.UNICODE)
-        tokens = document.split()
-        return tokens
+        tokens: List[str] = []
+        starts: List[int] = []
+        for match in _TOKEN.finditer(document):
+            token = match.group()
+            if not self.punctuation:
+                token = _PUNCTUATION.sub("", token)
+                if not token:
+                    continue
+            tokens.append(token)
+            starts.append(match.start())
+        return tokens, np.array(starts, dtype=np.int64)
 
 
 @njit(cache=True, nogil=True)

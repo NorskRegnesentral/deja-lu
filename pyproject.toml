@@ -47,6 +47,9 @@ dependencies = [
 
 [project.optional-dependencies]
 test = ["pytest"]
+# deja_lu.feature_extractor: publication dates, OpenLID language identification,
+# registered domains (public suffix list).  fasttext may need `fasttext-wheel` instead.
+features = ["htmldate", "fasttext", "tldextract"]
 
 [project.urls]
 Homepage = "https://github.com/NorskRegnesentral/FindMyText"

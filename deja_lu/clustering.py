@@ -3,7 +3,8 @@
 The goal is a *provenance graph* of the corpus: which documents share which passage.
 This module produces its **edges**: for every document ``d``, one record per passage
 it shares with another document ``e``, with the passage's span in both documents
-(:data:`EDGE_DTYPE`).  Grouping edges into clusters is a later step.
+(:data:`EDGE_DTYPE`; character offsets, the end being an estimate, see
+``comparators.approximate_ends``).  Grouping edges into clusters is a later step.
 
 Algorithm, per document ``d``
 -----------------------------
@@ -70,17 +71,19 @@ import numpy as np
 from numba import njit
 
 from . import index_builder
-from .comparators import FingerprintChainComparator
+from .comparators import DEFAULT_OFFSET_THRESHOLD, DEFAULT_POSITION_THRESHOLD, FingerprintChainComparator
 from .indexes import DOC_ID_DTYPE, ForwardIndex
 
 EDGE_DTYPE = np.dtype(
     [
         ("doc", DOC_ID_DTYPE),
         ("other", DOC_ID_DTYPE),  # other < doc
-        ("doc_start", np.uint32),  # token spans, end exclusive
-        ("doc_end", np.uint32),
+        # Character spans [start, approx_end) of the passage in each document; the
+        # end is an estimate (see comparators.approximate_ends).
+        ("doc_start", np.uint32),
+        ("doc_approx_end", np.uint32),
         ("other_start", np.uint32),
-        ("other_end", np.uint32),
+        ("other_approx_end", np.uint32),
         ("weight", np.float32),  # chain weight (see FingerprintChainComparator)
     ]
 )
@@ -122,7 +125,8 @@ class ClusteringParams:
     rarity_weighted : bool
         Weight chains by fingerprint rarity (default False).
     position_threshold, offset_threshold, min_cluster_size : int
-        Chain clustering thresholds (see :class:`FingerprintChainComparator`).
+        Chain clustering thresholds, in characters (see
+        :class:`FingerprintChainComparator`; defaults 110, 65, 5).
     batch_size : int
         Documents processed together (default 1024).
     range_size : int
@@ -139,8 +143,8 @@ class ClusteringParams:
     seeds: str = "window"
     omega: int = 10
     rarity_weighted: bool = False
-    position_threshold: int = 30
-    offset_threshold: int = 30
+    position_threshold: int = DEFAULT_POSITION_THRESHOLD
+    offset_threshold: int = DEFAULT_OFFSET_THRESHOLD
     min_cluster_size: int = 5
     batch_size: int = 1024
     range_size: int = 100_000
@@ -377,8 +381,8 @@ def _cluster_batch(index, comparator, extractor, weighting, lo, hi, params, head
             rows = np.empty(len(chains), dtype=EDGE_DTYPE)
             rows["doc"] = docs[i]
             rows["other"] = other
-            rows["doc_start"], rows["doc_end"] = chains["start1"], chains["end1"]
-            rows["other_start"], rows["other_end"] = chains["start2"], chains["end2"]
+            rows["doc_start"], rows["doc_approx_end"] = chains["start1"], chains["approx_end1"]
+            rows["other_start"], rows["other_approx_end"] = chains["start2"], chains["approx_end2"]
             rows["weight"] = chains["weight"]
             edges.append(rows)
     return np.concatenate(edges) if edges else np.empty(0, dtype=EDGE_DTYPE)
@@ -530,8 +534,8 @@ def edges_with_names(index: ForwardIndex, edges: np.ndarray) -> List[dict]:
         {
             "doc": index.doc_name(int(e["doc"])),
             "other": index.doc_name(int(e["other"])),
-            "doc_span": (int(e["doc_start"]), int(e["doc_end"])),
-            "other_span": (int(e["other_start"]), int(e["other_end"])),
+            "doc_span": (int(e["doc_start"]), int(e["doc_approx_end"])),
+            "other_span": (int(e["other_start"]), int(e["other_approx_end"])),
             "weight": float(e["weight"]),
         }
         for e in edges

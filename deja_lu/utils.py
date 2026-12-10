@@ -96,10 +96,10 @@ def stream_jsonl(
         max_length=max_length,
         max_nb=max_nb,
     )
-    for data in generator:
-        yield data
-
-    fd.close()
+    try:
+        yield from generator
+    finally:
+        fd.close()
 
 def json_line_reader(
     line_iterator,

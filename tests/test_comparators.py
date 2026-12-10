@@ -8,6 +8,7 @@ import itertools
 import numpy as np
 import pytest
 from test_retrieval import (
+    CHARS_PER_TOKEN,
     K_SMALL,
     LENGTH,
     PASSAGE_OFFSETS,
@@ -22,6 +23,7 @@ from deja_lu import comparators
 from deja_lu.comparators import (
     FingerprintChainComparator,
     NbSharedFingerprintsComparator,
+    approximate_ends,
     cluster_rectangle,
     largest_cluster_weight,
     shared_fingerprints,
@@ -35,6 +37,9 @@ COMPARATORS = [NbSharedFingerprintsComparator, FingerprintChainComparator]
 # Short enough for the 40-token passage (about ten fingerprints) to be a near
 # certain match while documents sharing nothing stay near zero.
 SHORT = 120.0
+# approximate_ends places the end of a chain at most this far past the start of
+# its last matched k-gram: (k + w) average words of 5.5 characters.
+END_SLACK = round((LENGTH + WINDOW) * 5.5)
 
 
 # ------------------------------------------------------------------- kernels
@@ -279,17 +284,19 @@ def test_rarity_weighting_discounts_frequent_fingerprints(small):
 # --------------------------------------------------------- controlled positions
 
 N_FP = 20
+STEP = 10  # characters between consecutive fingerprints of "block"
 
 
 def positions_index(path):
     """Four documents over the same 20 fingerprints, differing only in positions:
-    ``block`` holds them at 0..19, ``shifted`` at 50..69, ``split`` in two halves
-    500 apart, ``scattered`` 100 apart (no two within the default thresholds)."""
+    ``block`` holds them every 10 characters from 0, ``shifted`` the same from 500,
+    ``split`` in two halves 5 000 apart, ``scattered`` 1 000 apart (no two within
+    the default thresholds)."""
     layouts = {
-        "block": np.arange(N_FP),
-        "shifted": np.arange(N_FP) + 50,
-        "split": np.concatenate([np.arange(10), np.arange(10) + 500]),
-        "scattered": np.arange(N_FP) * 100,
+        "block": np.arange(N_FP) * STEP,
+        "shifted": np.arange(N_FP) * STEP + 500,
+        "split": np.concatenate([np.arange(10) * STEP, np.arange(10) * STEP + 5000]),
+        "scattered": np.arange(N_FP) * 1000,
     }
     # ForwardIndex.save wants the documents in doc id order (by name hash).
     encoded = encode_doc_names(list(layouts))
@@ -329,9 +336,9 @@ def test_chain_ignores_scattered_matches_but_not_shifted_ones(positions):
     assert chain.raw_score("block", "scattered") == 0.0
     assert chain.raw_score("scattered", "block") == 0.0
     # Wide enough thresholds reconnect the pieces.
-    wide = FingerprintChainComparator(positions, position_threshold=100, offset_threshold=100)
+    wide = FingerprintChainComparator(positions, position_threshold=1000, offset_threshold=1000)
     assert wide.raw_score("block", "scattered") == N_FP
-    assert FingerprintChainComparator(positions, offset_threshold=500).raw_score("block", "split") == N_FP
+    assert FingerprintChainComparator(positions, offset_threshold=5000).raw_score("block", "split") == N_FP
     # A cluster below min_cluster_size is noise.
     assert FingerprintChainComparator(positions, min_cluster_size=11).raw_score("block", "split") == 0.0
     assert FingerprintChainComparator(positions, min_cluster_size=10).raw_score("block", "split") == 10
@@ -370,18 +377,35 @@ def test_min_score_inverts_the_probability(small):
         comp.min_score(SHORT, 1.0)
 
 
+def test_approximate_ends_use_the_next_fingerprint_only_when_it_is_near():
+    k, w = 4, 6  # typical k-gram: 22 characters; a next fingerprint counts within 55
+    positions = np.array([0, 30, 60, 1000, 2000], dtype=np.int64)
+    last = np.array([0, 60, 1000, 2000, 500], dtype=np.int64)
+    assert approximate_ends(last, positions, k, w).tolist() == [30, 82, 1022, 2022, 522]
+    assert approximate_ends(np.array([7]), np.empty(0, np.int64), k, w).tolist() == [29]
+    assert len(approximate_ends(np.empty(0, np.int64), positions, k, w)) == 0
+
+
 def test_chains_report_spans_in_both_documents(positions):
     chain = FingerprintChainComparator(positions)
-    k = LENGTH
-    # block vs shifted: one chain covering everything, offset by 50 in the second.
+    typical = round(LENGTH * 5.5)  # the end past a last matched k-gram with no fingerprint near
+    last = (N_FP - 1) * STEP
+    # block vs shifted: one chain covering everything, offset by 500 in the second;
+    # neither document has a fingerprint after the chain.
     (c,) = chain.chains("block", "shifted", SHORT)
-    assert (c["start1"], c["end1"], c["start2"], c["end2"]) == (0, N_FP - 1 + k, 50, 50 + N_FP - 1 + k)
+    assert (c["start1"], c["approx_end1"]) == (0, last + typical)
+    assert (c["start2"], c["approx_end2"]) == (500, 500 + last + typical)
     assert c["n_fingerprints"] == N_FP and c["weight"] == N_FP
-    # block vs split: two chains of ten, in position order of block.
+    # block vs split: two chains of ten, in position order of block.  The first
+    # ends in block at its next fingerprint (10 characters on), but in split the
+    # next fingerprint is 5 000 characters away and is ignored.
     chains = chain.chains("block", "split", 60.0)
     assert len(chains) == 2
-    assert chains["start1"].tolist() == [0, 10] and chains["end1"].tolist() == [9 + k, 19 + k]
-    assert chains["start2"].tolist() == [0, 500] and chains["n_fingerprints"].tolist() == [10, 10]
+    assert chains["start1"].tolist() == [0, 10 * STEP]
+    assert chains["approx_end1"].tolist() == [10 * STEP, last + typical]
+    assert chains["start2"].tolist() == [0, 5000]
+    assert chains["approx_end2"].tolist() == [9 * STEP + typical, 5000 + 9 * STEP + typical]
+    assert chains["n_fingerprints"].tolist() == [10, 10]
     # Too short a fragment for either half at 1000 characters; nothing for scattered matches.
     assert len(chain.chains("block", "split", 1000.0)) == 0
     assert len(chain.chains("block", "scattered", 60.0)) == 0
@@ -399,6 +423,7 @@ def test_chains_report_spans_in_both_documents(positions):
 def test_chains_on_the_small_corpus(small):
     chain = FingerprintChainComparator(small)
     docs = dict(SMALL_DOCS)
+    c_ = CHARS_PER_TOKEN
     # The passage: one chain per pair of copies, inside the known offsets.  The
     # twins share the whole document, not just the passage: checked separately.
     for a, b in itertools.combinations(sorted(PASSAGE_OFFSETS), 2):
@@ -407,14 +432,16 @@ def test_chains_on_the_small_corpus(small):
         chains = chain.chains(a, b, SHORT)
         assert len(chains) == 1, (a, b)
         (c,) = chains
-        assert PASSAGE_OFFSETS[a] <= c["start1"] < c["end1"] <= PASSAGE_OFFSETS[a] + 40
-        assert PASSAGE_OFFSETS[b] <= c["start2"] < c["end2"] <= PASSAGE_OFFSETS[b] + 40
+        assert PASSAGE_OFFSETS[a] * c_ <= c["start1"] < c["approx_end1"] <= (PASSAGE_OFFSETS[a] + 40) * c_ + END_SLACK
+        assert PASSAGE_OFFSETS[b] * c_ <= c["start2"] < c["approx_end2"] <= (PASSAGE_OFFSETS[b] + 40) * c_ + END_SLACK
+        assert c["start1"] % c_ == 0 and c["start2"] % c_ == 0  # starts fall on token boundaries
     # Twins: one chain spanning (almost) the whole document.
     (c,) = chain.chains("orig", "twin", 1000.0)
-    assert c["start1"] == c["start2"] < WINDOW
-    assert c["end1"] == c["end2"] >= len(docs["orig"]) - LENGTH - WINDOW
+    assert c["start1"] == c["start2"] < WINDOW * c_
+    assert c["approx_end1"] == c["approx_end2"] >= (len(docs["orig"]) - LENGTH - WINDOW) * c_
     # pair-b copies tokens 100:130 of pair-a at offset 50.
     (c,) = chain.chains("pair-b", "pair-a", SHORT)
-    assert 50 <= c["start1"] < c["end1"] <= 80 and 100 <= c["start2"] < c["end2"] <= 130
+    assert 50 * c_ <= c["start1"] < c["approx_end1"] <= 80 * c_ + END_SLACK
+    assert 100 * c_ <= c["start2"] < c["approx_end2"] <= 130 * c_ + END_SLACK
     for name in UNRELATED:
         assert len(chain.chains("orig", name, SHORT)) == 0

@@ -9,7 +9,7 @@ import os
 
 import numpy as np
 import pytest
-from test_retrieval import LENGTH, PASSAGE_OFFSETS, SMALL_DOCS, UNRELATED, WINDOW, write_corpus
+from test_retrieval import CHARS_PER_TOKEN, LENGTH, PASSAGE_OFFSETS, SMALL_DOCS, UNRELATED, WINDOW, write_corpus
 
 from deja_lu import clustering
 from deja_lu.clustering import (
@@ -30,6 +30,7 @@ from deja_lu.indexes import ForwardIndex
 
 K = 3  # heads: the five passage copies see only the three smallest ids
 SHORT = 120.0  # see test_comparators.SHORT
+END_SLACK = round((LENGTH + WINDOW) * 5.5)  # see test_comparators.END_SLACK
 # Small ranges and batches, so that the corpus of ten documents spans several of
 # each; a small window, so that the ~10 fingerprints of the passage yield several
 # seeds (a passage needs at least min_votes seeds to be found).
@@ -91,14 +92,16 @@ def check_edges(index, edges):
         assert a not in UNRELATED and b not in UNRELATED
         (s1, e1), (s2, e2) = e["doc_span"], e["other_span"]
         assert s1 < e1 and s2 < e2 and e["weight"] > 0
+        c_ = CHARS_PER_TOKEN
         if {a, b} == {"orig", "twin"}:
-            assert s1 == s2 < WINDOW and e1 == e2 >= len(names["orig"]) - LENGTH - WINDOW
+            assert s1 == s2 < WINDOW * c_ and e1 == e2 >= (len(names["orig"]) - LENGTH - WINDOW) * c_
         elif a in PASSAGE_OFFSETS and b in PASSAGE_OFFSETS:
-            assert PASSAGE_OFFSETS[a] <= s1 and e1 <= PASSAGE_OFFSETS[a] + 40
-            assert PASSAGE_OFFSETS[b] <= s2 and e2 <= PASSAGE_OFFSETS[b] + 40
+            assert PASSAGE_OFFSETS[a] * c_ <= s1 and e1 <= (PASSAGE_OFFSETS[a] + 40) * c_ + END_SLACK
+            assert PASSAGE_OFFSETS[b] * c_ <= s2 and e2 <= (PASSAGE_OFFSETS[b] + 40) * c_ + END_SLACK
         else:  # pair-b copies pair-a[100:130] at offset 50
             span_b, span_a = ((s1, e1), (s2, e2)) if a == "pair-b" else ((s2, e2), (s1, e1))
-            assert 50 <= span_b[0] and span_b[1] <= 80 and 100 <= span_a[0] and span_a[1] <= 130
+            assert 50 * c_ <= span_b[0] and span_b[1] <= 80 * c_ + END_SLACK
+            assert 100 * c_ <= span_a[0] and span_a[1] <= 130 * c_ + END_SLACK
 
 
 def test_cluster_range_finds_the_reuse_relations(index):

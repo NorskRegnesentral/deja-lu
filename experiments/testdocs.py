@@ -4,7 +4,7 @@ A test document is either a *positive* (it contains a long segment copied, with 
 surface edits, from a document of the indexed corpus) or a *negative* (a document of the
 corpus rewritten so thoroughly that no segment of it aligns with the original any more).
 Whether two texts share a segment is decided by an oracle: the Smith-Waterman (SW) score
-of their best local alignment (see ``experiments/oracle.py``).
+of their best local alignment (see ``experiments/aligner.py``).
 
 Positive test documents
     1. A passage of about ``sw_threshold`` characters (plus a small slack of 5 %) is
@@ -69,7 +69,7 @@ import pyphen
 import tqdm
 
 from deja_lu import utils
-from experiments import oracle
+from experiments import aligner
 
 POSITIVE = "positive"
 NEGATIVE = "negative"
@@ -225,11 +225,21 @@ class Corpus:
         exclude = set(exclude_ids)
         self.data = []
         if jsonl_path is not None:
-            with open(jsonl_path, "r") as f:
+            nb_skipped = 0
+            with open(jsonl_path, "rb") as f:
                 for line in f:
-                    doc = orjson.loads(line)
-                    if doc_id(doc) not in exclude:
+                    if not line.strip():
+                        continue
+                    doc = _load_json_line(line)
+                    if doc is None:
+                        nb_skipped += 1
+                    elif doc_id(doc) not in exclude:
                         self.data.append(doc)
+            if nb_skipped:
+                print(
+                    f"Warning: skipped {nb_skipped} unparsable line(s) in {jsonl_path}",
+                    flush=True,
+                )
 
     def sample_doc(
         self, min_length: int = 1000, max_length: int = 50000, replace: bool = True
@@ -247,6 +257,22 @@ class Corpus:
         idx = candidates[np.random.randint(len(candidates))]
         doc = self.data.pop(idx) if not replace else self.data[idx]
         return {k: v for k, v in doc.items() if k not in {"seg_langs", "web-register", "doc_scores"}}
+
+
+def _load_json_line(line: bytes) -> Optional[dict]:
+    """Parse a JSONL line as a document, tolerating invalid UTF-8 bytes (which orjson
+    rejects) by decoding the line lossily.  Returns None if the line cannot be parsed
+    or is not a JSON object with a ``text`` string (e.g. a stray number or string)."""
+    try:
+        doc = orjson.loads(line)
+    except orjson.JSONDecodeError:
+        try:
+            doc = orjson.loads(line.decode("utf-8", errors="replace"))
+        except orjson.JSONDecodeError:
+            return None
+    if not isinstance(doc, dict) or not isinstance(doc.get("text"), str):
+        return None
+    return doc
 
 
 def doc_id(doc: dict) -> str:
@@ -310,7 +336,7 @@ class PositiveGenerator:
         if self.slack <= 0:
             raise ValueError("slack must be positive")
         self.dic = pyphen.Pyphen(lang="en")
-        self.aligner = oracle.LocalAligner()
+        self.aligner = aligner.LocalAligner()
         self.edit_functions = [
             self.add_hyphenation,
             self.change_casing,
@@ -602,6 +628,7 @@ class Paraphraser:
             conversations,
             self.sampling_params,
             chat_template_kwargs={"enable_thinking": False},
+            use_tqdm=False,
         )
         rewrites = []
         for chunk, output in zip(chunks, outputs):
@@ -645,7 +672,7 @@ class NegativeGenerator:
         self.sw_threshold = sw_threshold
         self.chunk_size = chunk_size
         self.max_rounds = max_rounds
-        self.aligner = oracle.LocalAligner()
+        self.aligner = aligner.LocalAligner()
 
     def sample(self) -> dict:
         """Generate one negative test document: a random corpus document rewritten (see
@@ -913,7 +940,7 @@ def sample_corpus(
     output_path: str,
     skip_prob: float = 0.9,
     min_length: int = 3_000,
-    max_length: int = 15_000,
+    max_length: int = 50_000,
 ) -> str:
     """Step 1: write nb_docs documents of a corpus to output_path (JSONL, one document
     per line, with normalised ``id`` and ``text`` fields).
@@ -922,6 +949,12 @@ def sample_corpus(
     the start with a high skip probability and left as soon as its share (nb_docs split
     evenly over the files) has been collected.  The sample is thus drawn from roughly
     the first share/(1-skip_prob) documents of every file.
+
+    If a file is read to the end before its share is collected, the shortfall is
+    redistributed to the other files.  If all files are exhausted, the corpus is read
+    again (without replacement, i.e. leaving out the documents already sampled) with a
+    skip probability lowered according to the estimated number of eligible documents
+    left, until nb_docs documents have been sampled or the whole corpus has been used.
 
     Args:
         corpus: a corpus file (.jsonl, .jsonl.gz or .jsonl.zst), a directory of such
@@ -939,42 +972,112 @@ def sample_corpus(
     if not 0.0 <= skip_prob < 1.0:
         raise ValueError("skip_prob must be in [0, 1)")
     corpus_files = _list_corpus_files(corpus)
-
-    # Spread the quota evenly, giving the remainder to the first files
-    base, extra = divmod(nb_docs, len(corpus_files))
-    quotas = [base + (1 if i < extra else 0) for i in range(len(corpus_files))]
-    for corpus_file, quota in zip(corpus_files, quotas):
-        print(f"Sampling {quota:,} documents from {corpus_file}", flush=True)
+    for corpus_file in corpus_files:
+        print(f"Sampling from {corpus_file}", flush=True)
 
     # Written to a temporary file first, so that a job reading output_path never
     # sees a partial sample (e.g. after a crash, or from a concurrent job)
     count = 0
+    seen_ids: set = set()
     progress_bar = tqdm.tqdm(total=nb_docs, desc="Sampling documents", unit="doc")
     with open(f"{output_path}.tmp", "w", encoding="utf-8") as f:
-        for corpus_file, quota in zip(corpus_files, quotas):
-            if quota == 0:
-                break  # quotas are non-increasing, so the remaining ones are 0 too
-            stream = _stream_corpus_file(
-                corpus_file,
-                skip_prob=skip_prob,
+
+        def write(doc: dict) -> None:
+            f.write(orjson.dumps(doc).decode("utf-8"))
+            f.write("\n")
+            seen_ids.add(doc["id"])
+            progress_bar.update(1)
+
+        pass_skip_prob = skip_prob
+        first_pass_count = None
+        while count < nb_docs:
+            nb_new = _sampling_pass(
+                corpus_files,
+                nb_docs - count,
+                skip_prob=pass_skip_prob,
                 min_length=min_length,
                 max_length=max_length,
-                max_nb=quota,
+                seen_ids=seen_ids,
+                write=write,
             )
-            for doc in stream:
-                f.write(orjson.dumps(doc).decode("utf-8"))
-                f.write("\n")
-                count += 1
-                progress_bar.update(1)
+            count += nb_new
+            if first_pass_count is None:
+                first_pass_count = nb_new
+            if count >= nb_docs:
+                break
+            # The pass stopped short, so every file was read to the end
+            if pass_skip_prob == 0.0:
+                break
+            # Estimate the number of eligible documents left (the first pass kept a
+            # fraction 1-skip_prob of them) and lower the skip probability so that the
+            # next pass is expected to yield 1.5x the shortfall, halving it at least
+            nb_eligible = first_pass_count / (1.0 - skip_prob)
+            nb_left = max(nb_eligible - count, 1.0)
+            keep_rate = min(1.0, 1.5 * (nb_docs - count) / nb_left)
+            pass_skip_prob = min(1.0 - keep_rate, pass_skip_prob / 2) if nb_new > 0 else 0.0
+            print(
+                f"Corpus exhausted after {count:,} documents: reading it again with "
+                f"skip probability {pass_skip_prob:.3f} (≈{nb_left:,.0f} eligible "
+                "documents left)",
+                flush=True,
+            )
     progress_bar.close()
     os.replace(f"{output_path}.tmp", output_path)
     if count < nb_docs:
         print(
             f"WARNING: only {count:,} of the requested {nb_docs:,} documents could be "
-            "sampled (corpus too small for the length bounds and skip probability)"
+            "sampled (the corpus has no more documents within the length bounds)"
         )
     print(f"Wrote {count:,} documents to {output_path}")
     return output_path
+
+
+def _sampling_pass(
+    corpus_files: List[str],
+    nb_docs: int,
+    skip_prob: float,
+    min_length: int,
+    max_length: int,
+    seen_ids: set,
+    write: Callable[[dict], None],
+) -> int:
+    """One pass over the corpus files, sampling up to nb_docs documents not in seen_ids
+    and passing each of them to write.  The quota is spread evenly over the files; the
+    shortfall of a file read to the end is redistributed to the files still open.
+    Returns the number of documents sampled; it is lower than nb_docs only if every
+    file was read to the end."""
+    streams = [
+        _stream_corpus_file(
+            corpus_file, skip_prob=skip_prob, min_length=min_length, max_length=max_length
+        )
+        for corpus_file in corpus_files
+    ]
+    exhausted = [False] * len(streams)
+    total = 0
+    try:
+        while total < nb_docs:
+            active = [i for i in range(len(streams)) if not exhausted[i]]
+            if not active:
+                break
+            base, extra = divmod(nb_docs - total, len(active))
+            for rank, i in enumerate(active):
+                quota = base + (1 if rank < extra else 0)
+                taken = 0
+                while taken < quota:
+                    doc = next(streams[i], None)
+                    if doc is None:
+                        exhausted[i] = True
+                        print(f"Read {corpus_files[i]} to the end", flush=True)
+                        break
+                    if doc["id"] in seen_ids:
+                        continue
+                    write(doc)
+                    taken += 1
+                total += taken
+    finally:
+        for stream in streams:
+            stream.close()
+    return total
 
 
 def generate_negatives(

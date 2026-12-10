@@ -7,7 +7,7 @@ can be merged); the last step drops the singletons (``min_df = 2``: the *final*,
 compact index, which cannot be merged further).
 
 1. **Shards** (``Indexer.index_file``).  The documents of a corpus file are
-   tokenised and winnowed; their (fingerprint, position) pairs accumulate in a
+   tokenised and winnowed; their (fingerprint, character offset) pairs accumulate in a
    ``ShardBuffer`` and are written as a shard whenever the memory budget is
    reached.  A shard is a complete partial index: sorting its entries by
    fingerprint gives the hash table, and since the entries of a fingerprint come
@@ -413,7 +413,8 @@ class ShardBuffer:
         ``(fps, positions)`` of ``Winnower.get_winnowed_fingerprints``, in position
         order.  A document id already in the buffer is skipped (returns False); one
         that cannot be stored (see ``indexes.encode_doc_name``) raises ``ValueError``.
-        Positions beyond ``MAX_POSITION`` are dropped with a warning."""
+        Fingerprints at character offsets beyond ``MAX_POSITION`` are dropped with a
+        warning."""
         indexes.encode_doc_name(doc_id)
         if doc_id in self.doc_id_map:
             return False
@@ -424,8 +425,8 @@ class ShardBuffer:
         if len(positions) and positions[-1] > MAX_POSITION:
             n_kept = int(np.searchsorted(positions, MAX_POSITION, side="right"))
             print(
-                f"Warning: document {doc_id!r} has more than {MAX_POSITION + 1:,} tokens; "
-                f"keeping its first {MAX_POSITION + 1:,} ({len(fps) - n_kept:,} fingerprints dropped)", flush=True,
+                f"Warning: document {doc_id!r} is longer than {MAX_POSITION + 1:,} characters; "
+                f"keeping the fingerprints of its first {MAX_POSITION + 1:,} ({len(fps) - n_kept:,} dropped)", flush=True,
             )
             fps, positions = fps[:n_kept], positions[:n_kept]
 

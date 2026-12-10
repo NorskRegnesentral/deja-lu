@@ -2,8 +2,10 @@
 
 What an index holds
 -------------------
-- The **forward index**: for every document, its fingerprints and their token
-  positions, in position order.  Documents are addressed by a *doc id*: the rank
+- The **forward index**: for every document, its fingerprints and their positions,
+  in position order.  The position of a fingerprint is the character offset, in
+  the document string, of the first token of its k-gram (``winnower.POSITIONS``);
+  the k-gram's extent is not stored.  Documents are addressed by a *doc id*: the rank
   of the document's name among all names sorted by their 64-bit hash (ties by
   name; see :func:`doc_name_order`).  Ids are thus pseudo-random with respect to
   the corpus order (so that "the smallest doc id holding a fingerprint" is not
@@ -40,8 +42,9 @@ Technical details
 -----
 Arrays are memory-mapped when the index is opened. The entries of document ``d`` are
 ``forward_entries[forward_bounds[d]:forward_bounds[d + 1]]``, each packing a
-fingerprint id (``FP_BITS`` high bits) and a token position (``POSITION_BITS`` low
-bits); :func:`unpack_entries` yields the ``FORWARD_DTYPE`` view.  
+fingerprint id (``FP_BITS`` high bits) and a character offset (``POSITION_BITS`` low
+bits, so documents are indexed up to their first ``2**POSITION_BITS`` characters);
+:func:`unpack_entries` yields the ``FORWARD_DTYPE`` view.  
 
 Since doc ids follow the name hashes, name -> id is a binary search over the stored names.
 
@@ -68,7 +71,7 @@ MAX_DOC_NAME_BYTES = 255  # of the UTF-8 encoding of a document name
 DF_DTYPE = np.uint32
 ENTRY_DTYPE = np.uint64  # a packed forward entry
 
-# A packed entry: fingerprint id << POSITION_BITS | position.
+# A packed entry: fingerprint id << POSITION_BITS | position (character offset).
 FP_BITS, POSITION_BITS = 40, 24
 MAX_FP_ID = 2**FP_BITS - 1
 MAX_POSITION = 2**POSITION_BITS - 1
@@ -369,7 +372,7 @@ class ForwardIndex:
 
 
 def pack_entries(fp_ids: np.ndarray, positions: np.ndarray) -> np.ndarray:
-    """Pack fingerprint ids and token positions into ``ENTRY_DTYPE`` words."""
+    """Pack fingerprint ids and character offsets into ``ENTRY_DTYPE`` words."""
     fp_ids = np.asarray(fp_ids, dtype=np.uint64)
     positions = np.asarray(positions, dtype=np.uint64)
     if len(fp_ids) and (fp_ids.max() > MAX_FP_ID or positions.max() > MAX_POSITION):
