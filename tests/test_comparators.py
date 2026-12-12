@@ -23,9 +23,9 @@ from deja_lu import comparators
 from deja_lu.comparators import (
     FingerprintChainComparator,
     NbSharedFingerprintsComparator,
-    approximate_ends,
     cluster_rectangle,
     largest_cluster_weight,
+    loose_ends,
     shared_fingerprints,
     shared_pairs,
 )
@@ -37,8 +37,12 @@ COMPARATORS = [NbSharedFingerprintsComparator, FingerprintChainComparator]
 # Short enough for the 40-token passage (about ten fingerprints) to be a near
 # certain match while documents sharing nothing stay near zero.
 SHORT = 120.0
-# approximate_ends places the end of a chain at most this far past the start of
-# its last matched k-gram: (k + w) average words of 5.5 characters.
+# A fragment length the twins (160 tokens, about 45 fingerprints) exceed by a wide
+# margin: the model counts 5.5 characters per word, so 1000 characters would ask for
+# more k-grams than they hold.
+WHOLE = 700.0
+# Without a fingerprint after a chain, its loose end is this far past its strict
+# end: (k + w) average words of 5.5 characters.
 END_SLACK = round((LENGTH + WINDOW) * 5.5)
 
 
@@ -179,18 +183,36 @@ def test_constructor_accepts_a_path_and_validates(small_dir):
     comp = NbSharedFingerprintsComparator(small_dir)
     try:
         assert comp.index.num_documents == len(SMALL_DOCS)
-        assert comp.compare("orig", "twin") > 0.95
+        assert comp.compare("orig", "twin", WHOLE) > 0.95
     finally:
         comp.close()
     with pytest.raises(ValueError):
         NbSharedFingerprintsComparator(small_dir, dispersion=0.0)
     with pytest.raises(ValueError):
         FingerprintChainComparator(small_dir, min_cluster_size=0)
+    with pytest.raises(ValueError):
+        FingerprintChainComparator(small_dir, edit_rate=1.0)
+
+
+def test_edit_rate_sets_the_tolerance_of_the_threshold(small):
+    default = FingerprintChainComparator(small)
+    assert default.edit_rate == comparators.DEFAULT_EDIT_RATE == 0.05
+    verbatim = FingerprintChainComparator(small, edit_rate=0.0)
+    lenient = FingerprintChainComparator(small, edit_rate=0.2)
+    # Fewer tolerated edits: more fingerprints expected, so a higher score threshold.
+    assert verbatim.min_score(1000.0) > default.min_score(1000.0) > lenient.min_score(1000.0)
+    k, w = LENGTH, WINDOW
+    expected = (1 - 0.2) ** k * (1000.0 / 5.5 - k + 1) * 2 / (w + 1)
+    assert lenient._expected_fingerprints(1000.0) == pytest.approx(expected)
+    assert verbatim._expected_fingerprints(1000.0) == pytest.approx((1000.0 / 5.5 - k + 1) * 2 / (w + 1))
+    # The same raw score is less of a match under a stricter tolerance.
+    score = default.min_score(1000.0)
+    assert verbatim._to_probability(score, 1000.0) < 0.5 < lenient._to_probability(score, 1000.0)
 
 
 def test_twin_is_a_certain_match_and_unrelated_documents_are_not(comparator):
-    assert comparator.compare("orig", "twin") > 0.95
-    assert comparator.compare("orig", "orig") > 0.95
+    assert comparator.compare("orig", "twin", WHOLE) > 0.95
+    assert comparator.compare("orig", "orig", WHOLE) > 0.95
     for a, b in itertools.combinations(sorted(UNRELATED), 2):
         assert comparator.compare(a, b, SHORT) < 0.05
         assert comparator.raw_score(a, b) == 0.0
@@ -377,34 +399,38 @@ def test_min_score_inverts_the_probability(small):
         comp.min_score(SHORT, 1.0)
 
 
-def test_approximate_ends_use_the_next_fingerprint_only_when_it_is_near():
-    k, w = 4, 6  # typical k-gram: 22 characters; a next fingerprint counts within 55
+def test_loose_ends_are_the_next_fingerprint_or_a_slack_past_the_strict_end():
+    slack = 55  # (k + w) average words for k = 4, w = 6
     positions = np.array([0, 30, 60, 1000, 2000], dtype=np.int64)
     last = np.array([0, 60, 1000, 2000, 500], dtype=np.int64)
-    assert approximate_ends(last, positions, k, w).tolist() == [30, 82, 1022, 2022, 522]
-    assert approximate_ends(np.array([7]), np.empty(0, np.int64), k, w).tolist() == [29]
-    assert len(approximate_ends(np.empty(0, np.int64), positions, k, w)) == 0
+    assert loose_ends(last, positions, slack).tolist() == [30, 1000, 2000, 2056, 1000]
+    assert loose_ends(np.array([7]), np.empty(0, np.int64), slack).tolist() == [63]
+    assert len(loose_ends(np.empty(0, np.int64), positions, slack)) == 0
+    assert np.all(loose_ends(last, positions, slack) >= last + 1)  # never before the strict end
 
 
 def test_chains_report_spans_in_both_documents(positions):
     chain = FingerprintChainComparator(positions)
-    typical = round(LENGTH * 5.5)  # the end past a last matched k-gram with no fingerprint near
+    assert chain._loose_end_slack == END_SLACK
     last = (N_FP - 1) * STEP
     # block vs shifted: one chain covering everything, offset by 500 in the second;
-    # neither document has a fingerprint after the chain.
+    # neither document has a fingerprint after the chain, so the loose ends fall
+    # back to the slack.
     (c,) = chain.chains("block", "shifted", SHORT)
-    assert (c["start1"], c["approx_end1"]) == (0, last + typical)
-    assert (c["start2"], c["approx_end2"]) == (500, 500 + last + typical)
+    assert (c["start1"], c["strict_end1"], c["loose_end1"]) == (0, last + 1, last + 1 + END_SLACK)
+    assert (c["start2"], c["strict_end2"], c["loose_end2"]) == (500, 500 + last + 1, 500 + last + 1 + END_SLACK)
     assert c["n_fingerprints"] == N_FP and c["weight"] == N_FP
     # block vs split: two chains of ten, in position order of block.  The first
-    # ends in block at its next fingerprint (10 characters on), but in split the
-    # next fingerprint is 5 000 characters away and is ignored.
+    # ends loosely at the next fingerprint: 10 characters on in block, but 5 000
+    # characters away in split.
     chains = chain.chains("block", "split", 60.0)
     assert len(chains) == 2
     assert chains["start1"].tolist() == [0, 10 * STEP]
-    assert chains["approx_end1"].tolist() == [10 * STEP, last + typical]
+    assert chains["strict_end1"].tolist() == [9 * STEP + 1, last + 1]
+    assert chains["loose_end1"].tolist() == [10 * STEP, last + 1 + END_SLACK]
     assert chains["start2"].tolist() == [0, 5000]
-    assert chains["approx_end2"].tolist() == [9 * STEP + typical, 5000 + 9 * STEP + typical]
+    assert chains["strict_end2"].tolist() == [9 * STEP + 1, 5000 + 9 * STEP + 1]
+    assert chains["loose_end2"].tolist() == [5000, 5000 + 9 * STEP + 1 + END_SLACK]
     assert chains["n_fingerprints"].tolist() == [10, 10]
     # Too short a fragment for either half at 1000 characters; nothing for scattered matches.
     assert len(chain.chains("block", "split", 1000.0)) == 0
@@ -432,16 +458,18 @@ def test_chains_on_the_small_corpus(small):
         chains = chain.chains(a, b, SHORT)
         assert len(chains) == 1, (a, b)
         (c,) = chains
-        assert PASSAGE_OFFSETS[a] * c_ <= c["start1"] < c["approx_end1"] <= (PASSAGE_OFFSETS[a] + 40) * c_ + END_SLACK
-        assert PASSAGE_OFFSETS[b] * c_ <= c["start2"] < c["approx_end2"] <= (PASSAGE_OFFSETS[b] + 40) * c_ + END_SLACK
+        assert PASSAGE_OFFSETS[a] * c_ <= c["start1"] < c["strict_end1"] <= (PASSAGE_OFFSETS[a] + 40) * c_
+        assert PASSAGE_OFFSETS[b] * c_ <= c["start2"] < c["strict_end2"] <= (PASSAGE_OFFSETS[b] + 40) * c_
+        assert c["strict_end1"] <= c["loose_end1"] and c["strict_end2"] <= c["loose_end2"]
         assert c["start1"] % c_ == 0 and c["start2"] % c_ == 0  # starts fall on token boundaries
     # Twins: one chain spanning (almost) the whole document.
-    (c,) = chain.chains("orig", "twin", 1000.0)
+    (c,) = chain.chains("orig", "twin", WHOLE)
     assert c["start1"] == c["start2"] < WINDOW * c_
-    assert c["approx_end1"] == c["approx_end2"] >= (len(docs["orig"]) - LENGTH - WINDOW) * c_
+    assert c["strict_end1"] == c["strict_end2"] > (len(docs["orig"]) - LENGTH - WINDOW) * c_
+    assert c["loose_end1"] == c["loose_end2"] == c["strict_end1"] + END_SLACK  # no fingerprint after it
     # pair-b copies tokens 100:130 of pair-a at offset 50.
     (c,) = chain.chains("pair-b", "pair-a", SHORT)
-    assert 50 * c_ <= c["start1"] < c["approx_end1"] <= 80 * c_ + END_SLACK
-    assert 100 * c_ <= c["start2"] < c["approx_end2"] <= 130 * c_ + END_SLACK
+    assert 50 * c_ <= c["start1"] < c["strict_end1"] <= 80 * c_ and c["strict_end1"] <= c["loose_end1"]
+    assert 100 * c_ <= c["start2"] < c["strict_end2"] <= 130 * c_ and c["strict_end2"] <= c["loose_end2"]
     for name in UNRELATED:
         assert len(chain.chains("orig", name, SHORT)) == 0

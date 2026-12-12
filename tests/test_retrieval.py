@@ -152,9 +152,9 @@ def test_passage_hits_are_at_the_right_positions(small):
         hits = entries[np.isin(entries["fp"], list(query_ids))]
         assert len(hits) > 0
         positions = hits["position"].tolist()
-        # A k-gram at position p covers tokens p .. p + LENGTH - 1.
-        assert min(positions) >= offset
-        assert max(positions) <= offset + len(PASSAGE) - LENGTH
+        # Positions are character offsets; a k-gram at token p covers tokens p .. p + LENGTH - 1.
+        assert min(positions) >= offset * CHARS_PER_TOKEN
+        assert max(positions) <= (offset + len(PASSAGE) - LENGTH) * CHARS_PER_TOKEN
 
 
 def test_unshared_part_of_a_document_is_found_only_in_its_copies(small):

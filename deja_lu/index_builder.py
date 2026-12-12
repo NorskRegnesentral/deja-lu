@@ -70,7 +70,7 @@ def build_index(
     corpus_file: str,
     index_dir: str,
     length: int = 4,
-    window_size: int = 6,
+    window_size: int = 8,
     n_workers: Optional[int] = None,
     max_memory_gb: Optional[float] = None,
     stop_after: Optional[int] = None,
@@ -94,7 +94,7 @@ def build_index(
             object per line with a unique "id" and a "text".
         index_dir: Directory of the resulting index.
         length: k-gram length for fingerprinting (default 4).
-        window_size: Winnowing window size (default 6).
+        window_size: Winnowing window size (default 8).
         n_workers: Number of processes (default: the CPUs available to this process).
         max_memory_gb: Memory budget, for the shard buffer and the workers
             (default: 80% of the memory currently available; set it explicitly
@@ -261,7 +261,7 @@ class Indexer:
 
     Args:
         length: k-gram length for fingerprinting (default 4).
-        window_size: Winnowing window size (default 6).
+        window_size: Winnowing window size (default 8).
         n_workers: Process budget, including the parent that reads and inserts;
             ``n_workers - 1`` processes fingerprint (default: the CPUs available to
             this process).
@@ -274,7 +274,7 @@ class Indexer:
     def __init__(
         self,
         length: int = 4,
-        window_size: int = 6,
+        window_size: int = 8,
         n_workers: Optional[int] = None,
         max_memory_gb: Optional[float] = None,
         nb_heads: int = 16,
@@ -1118,7 +1118,7 @@ if __name__ == "__main__":
     index_parser.add_argument("corpus_file", help="Corpus file (.jsonl, .jsonl.gz or .jsonl.zst)")
     index_parser.add_argument("index_dir", help="Directory of the resulting index")
     index_parser.add_argument("--length", type=int, default=4, help="k-gram length (default: 4)")
-    index_parser.add_argument("--window_size", type=int, default=6, help="Winnowing window size (default: 6)")
+    index_parser.add_argument("--window_size", type=int, default=8, help="Winnowing window size (default: 8)")
     index_parser.add_argument("--stop_after", type=int, default=None, help="Index only this many documents")
     index_parser.add_argument("--nb_heads", type=int, default=16, metavar="K", help="Head length (default: 16)")
 

@@ -60,19 +60,28 @@ Prepared = Tuple[np.ndarray, np.ndarray, np.ndarray]
 
 # One passage found by FingerprintChainComparator.chains: its score, its number of
 # distinct fingerprints and its span in each document, in characters.  A span runs
-# from the first character of the first matched k-gram to ``approx_end``
-# (exclusive), an estimate of where the last matched k-gram ends: see
-# ``approximate_ends``.
+# from the first character of the first matched k-gram (``start``) to an end that
+# the index, which stores where k-grams start but not where they end, can only
+# bracket: ``strict_end`` (the start of the last matched k-gram, plus one: the
+# passage certainly reaches it) and ``loose_end`` (the start of the document's next
+# fingerprint, which the passage does not include; see ``chain_ends``).
 CHAIN_DTYPE = np.dtype(
     [
         ("weight", np.float32),
         ("n_fingerprints", np.uint32),
         ("start1", np.uint32),
-        ("approx_end1", np.uint32),
+        ("strict_end1", np.uint32),
+        ("loose_end1", np.uint32),
         ("start2", np.uint32),
-        ("approx_end2", np.uint32),
+        ("strict_end2", np.uint32),
+        ("loose_end2", np.uint32),
     ]
 )
+
+# Tolerated word-edit rate of the probability model (see
+# _BaseComparator._to_probability): the fraction of the words of a reused passage
+# that may have been edited for the passage to still count as reuse.
+DEFAULT_EDIT_RATE = 0.05
 
 # ---------------------------------------------------------------------------
 # Comparators
@@ -80,7 +89,7 @@ CHAIN_DTYPE = np.dtype(
 
 
 class _BaseComparator(ABC):
-    """Shared initialisation and probability model of the comparators.
+    r"""Shared initialisation and probability model of the comparators.
 
     Parameters
     ----------
@@ -94,6 +103,11 @@ class _BaseComparator(ABC):
         Ratio of the variance to the mean of the shared-fingerprint count, used to
         convert raw scores to probabilities (default: 0.5; see
         :meth:`_to_probability`).
+    edit_rate : float
+        Tolerated word-edit rate :math:`\epsilon` of the probability model: the
+        fraction of the words of a passage that may have been edited for it to
+        still count as reuse (default: :data:`DEFAULT_EDIT_RATE`, 0.05; see
+        :meth:`_to_probability`).
 
     """
 
@@ -102,13 +116,17 @@ class _BaseComparator(ABC):
         index: Union[str, ForwardIndex],
         rarity_weighted: bool = False,
         dispersion: float = 0.5,
+        edit_rate: float = DEFAULT_EDIT_RATE,
     ):
         if dispersion <= 0:
             raise ValueError("dispersion must be positive")
+        if not 0.0 <= edit_rate < 1.0:
+            raise ValueError("edit_rate must lie in [0, 1)")
         self._owns_index = not isinstance(index, ForwardIndex)
         self.index = ForwardIndex(index) if self._owns_index else index
         self.rarity_weighted = rarity_weighted
         self.dispersion = dispersion
+        self.edit_rate = edit_rate
         self.index_metadata = self.index.get_metadata()
         # Rarity weights are calibrated once from the index so that scores stay on
         # the scale of a plain count (see RarityWeighting); summing unequal weights
@@ -198,14 +216,14 @@ class _BaseComparator(ABC):
             return np.ones(len(fp_ids), dtype=np.float64)
         return self.weighting(fp_ids)
 
-    def _expected_fingerprints(self, min_fragment_length: float, edit_rate: float = 0.1) -> float:
+    def _expected_fingerprints(self, min_fragment_length: float) -> float:
         """Expected shared-fingerprint count :math:`N_0` of a passage of
         ``min_fragment_length`` characters with a word-edit rate of ``edit_rate``
         (see :meth:`_to_probability`)."""
         k = self.index_metadata["length"]
         w = self.index_metadata["window_size"]
         n_kgrams = max(min_fragment_length / _AVG_CHARS_PER_WORD - k + 1, 1.0)
-        corrected_ngrams = (1 - edit_rate) ** k * n_kgrams
+        corrected_ngrams = (1 - self.edit_rate) ** k * n_kgrams
         return corrected_ngrams * 2 / (w + 1)
 
     def _to_probability(
@@ -226,8 +244,11 @@ class _BaseComparator(ABC):
         .. math::
             N_0 = (1 - \epsilon)^k \left(\frac{L_0}{\bar{c}} - k + 1\right) \frac{2}{w + 1}
 
-        (:math:`N_0 \approx 33` for :math:`L_0 = 1000`, :math:`k = 4`, :math:`w = 6`,
-        :math:`\epsilon = 0.1`; see :meth:`_expected_fingerprints`).
+        (:math:`N_0 \approx 31` for :math:`L_0 = 1000`, :math:`k = 5`, :math:`w = 8`,
+        :math:`\epsilon = 0.05`; see :meth:`_expected_fingerprints`).  The edit rate
+        :math:`\epsilon` (``edit_rate``) is a tolerance, not a measurement: it sets
+        how much editing a passage of :math:`L_0` characters may have undergone and
+        still reach :math:`P = 0.5`.
 
         The count varies much less than a Poisson variable with the same mean, because
         winnowing selects fingerprints regularly: every window contains at least one and
@@ -301,6 +322,8 @@ class FingerprintChainComparator(_BaseComparator):
         the largest cluster count (default: ``False``).
     dispersion : float
         See :class:`_BaseComparator` (default: 0.5).
+    edit_rate : float
+        See :class:`_BaseComparator` (default: :data:`DEFAULT_EDIT_RATE`).
     position_threshold : int
         Maximum difference in first-document position between neighbours, in
         characters: the longest gap without a shared fingerprint that a passage
@@ -321,11 +344,12 @@ class FingerprintChainComparator(_BaseComparator):
         index: Union[str, ForwardIndex],
         rarity_weighted: bool = False,
         dispersion: float = 0.5,
+        edit_rate: float = DEFAULT_EDIT_RATE,
         position_threshold: int = DEFAULT_POSITION_THRESHOLD,
         offset_threshold: int = DEFAULT_OFFSET_THRESHOLD,
         min_cluster_size: int = 5,
     ):
-        super().__init__(index, rarity_weighted=rarity_weighted, dispersion=dispersion)
+        super().__init__(index, rarity_weighted=rarity_weighted, dispersion=dispersion, edit_rate=edit_rate)
         if position_threshold < 0 or offset_threshold < 0:
             raise ValueError("position_threshold and offset_threshold must be non-negative")
         if min_cluster_size < 1:
@@ -347,8 +371,9 @@ class FingerprintChainComparator(_BaseComparator):
 
         A passage is a cluster of shared fingerprints whose weight gives at least
         ``min_probability`` for ``min_fragment_length`` characters (see
-        :meth:`min_score`); its spans are character offsets, ``[start, approx_end)``
-        (see :data:`CHAIN_DTYPE` and :func:`approximate_ends`).
+        :meth:`min_score`); its spans are character offsets, from ``start`` to an
+        end bracketed by ``strict_end`` and ``loose_end`` (see :data:`CHAIN_DTYPE`
+        and :func:`chain_ends`).
         """
         return self._chains(self.index.doc_id(name1), self.index.doc_id(name2), min_fragment_length, min_probability)
 
@@ -404,10 +429,20 @@ class FingerprintChainComparator(_BaseComparator):
         chains = np.empty(len(weight), dtype=CHAIN_DTYPE)
         chains["weight"] = weight
         chains["n_fingerprints"] = n_fp
-        k, w = self.index_metadata["length"], self.index_metadata["window_size"]
-        chains["start1"], chains["approx_end1"] = lo1, approximate_ends(hi1, doc1[2], k, w)
-        chains["start2"], chains["approx_end2"] = lo2, approximate_ends(hi2, doc2[2], k, w)
+        slack = self._loose_end_slack
+        chains["start1"], chains["strict_end1"], chains["loose_end1"] = lo1, hi1 + 1, loose_ends(hi1, doc1[2], slack)
+        chains["start2"], chains["strict_end2"], chains["loose_end2"] = lo2, hi2 + 1, loose_ends(hi2, doc2[2], slack)
         return chains
+
+    @property
+    def _loose_end_slack(self) -> int:
+        """Fallback of :func:`loose_ends` when a document has no fingerprint after
+        the chain: ``(k + w)`` average words.  Winnowing selects a k-gram in every
+        window of ``w``, so had the document gone on for ``k + w - 1`` more tokens
+        it would have had another fingerprint: it ends (or its fingerprints do)
+        within about that many words of the last matched start."""
+        k, w = self.index_metadata["length"], self.index_metadata["window_size"]
+        return int(round((k + w) * _AVG_CHARS_PER_WORD))
 
     @staticmethod
     def _filter_chains(chains: np.ndarray, threshold: float) -> np.ndarray:
@@ -415,32 +450,28 @@ class FingerprintChainComparator(_BaseComparator):
         return kept[np.argsort(kept["start1"], kind="stable")]
 
 
-def approximate_ends(last_starts: np.ndarray, sorted_positions: np.ndarray, k: int, w: int) -> np.ndarray:
-    """Estimated end (exclusive character offset) of chains whose last matched
-    k-gram starts at ``last_starts``, in a document whose fingerprint positions are
-    ``sorted_positions`` (increasing).
+def loose_ends(last_starts: np.ndarray, sorted_positions: np.ndarray, slack: int) -> np.ndarray:
+    """Loose end (exclusive character offset) of chains whose last matched k-gram
+    starts at ``last_starts``, in a document whose fingerprint positions are
+    ``sorted_positions`` (increasing): the start of the document's first fingerprint
+    after the last matched one, which the passage does not include, or
+    ``last_start + 1 + slack`` when there is none (the document ends soon after; see
+    ``FingerprintChainComparator._loose_end_slack``).
 
-    The index stores where a k-gram starts, not where it ends.  The end of a chain
-    is estimated by the start of the document's next fingerprint: winnowing keeps
-    at least one k-gram in every window of ``w``, so when every fingerprint of the
-    document is there, the next one starts within ``w`` tokens, about where the
-    last k-gram (``k`` tokens) ends.  But a compact index (``min_df >= 2``) has
-    dropped the fingerprints found in one document, which is most of what follows
-    a shared passage, and the next fingerprint left may lie far away or not exist:
-    one further than ``(k + w)`` average words is ignored, and the end is then
-    the last start plus the average length of a k-gram (``k`` words of
-    :data:`_AVG_CHARS_PER_WORD` characters).
+    The strict end of a chain is ``last_start + 1``: the passage certainly reaches
+    the last matched k-gram.  Its true end lies between the two; in a compact
+    index (``min_df >= 2``), where singletons are gone, the next fingerprint may be
+    far and the loose end is loose indeed.
     """
     last_starts = np.asarray(last_starts, dtype=np.int64)
     sorted_positions = np.asarray(sorted_positions, dtype=np.int64)
-    typical = last_starts + int(round(k * _AVG_CHARS_PER_WORD))
+    fallback = last_starts + 1 + slack
     if not len(sorted_positions) or not len(last_starts):
-        return typical
+        return fallback
     following = np.searchsorted(sorted_positions, last_starts, side="right")
     has_next = following < len(sorted_positions)
     next_start = sorted_positions[np.minimum(following, len(sorted_positions) - 1)]
-    near = has_next & (next_start - last_starts <= int(round((k + w) * _AVG_CHARS_PER_WORD)))
-    return np.where(near, next_start, typical)
+    return np.where(has_next, next_start, fallback)
 
 
 class RarityWeighting:

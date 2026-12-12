@@ -1,5 +1,6 @@
 """Utility functions for handling JSONL and JSONL.ZST files."""
 
+import ast
 import gzip
 import io
 import json
@@ -317,3 +318,20 @@ def _search_file(path, doc_id: str, stop, counts):
             if stop.is_set():
                 return None
     return None
+
+def parse_overrides(args: Iterable[str]) -> Dict[str, Any]:
+    """Keyword arguments from command-line words: ``key=value`` with the value parsed as a
+    Python literal when possible (else kept as a string), and a bare ``key`` meaning True,
+    e.g. ['fresh', 'min_votes=3', 'seeds=all'] -> {'fresh': True, 'min_votes': 3, 'seeds': 'all'}.
+    """
+    overrides: Dict[str, Any] = {}
+    for arg in args:
+        key, sep, value = arg.partition("=")
+        if not sep:
+            overrides[key] = True
+            continue
+        try:
+            overrides[key] = ast.literal_eval(value)
+        except (ValueError, SyntaxError):
+            overrides[key] = value
+    return overrides

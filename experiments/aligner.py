@@ -7,10 +7,26 @@ for performance and includes options for verbose output and handling long sequen
 
 from __future__ import annotations
 
+import functools
 from typing import Dict, Tuple
 
 import numpy as np
 from numba import jit, objmode
+
+
+@functools.lru_cache(maxsize=None)
+def _lowercase_codepoint(codepoint: int) -> int:
+    """The lowercase of a codepoint when it is a single codepoint, else itself."""
+    lower = chr(codepoint).lower()
+    return ord(lower) if len(lower) == 1 else codepoint
+
+
+def lowercase_codepoints(codepoints: np.ndarray) -> np.ndarray:
+    """Lowercase an array of codepoints element-wise (same length: a letter whose
+    lowercase form takes several codepoints is left as is)."""
+    unique, inverse = np.unique(codepoints, return_inverse=True)
+    folded = np.fromiter((_lowercase_codepoint(int(cp)) for cp in unique), dtype=np.uint32, count=len(unique))
+    return folded[inverse]
 
 
 def align(text1: str, text2: str, multiple_passes: bool = False) -> AlignmentResult:
@@ -189,6 +205,7 @@ class LocalAligner:
         max_length_one_pass: int = 1000,
         min_region_length: int = 10,
         match_score: float = 1.0,
+        case_sensitive: bool = False,
     ):
         """Initialize the LocalAligner.
 
@@ -202,6 +219,12 @@ class LocalAligner:
             Minimum length for a matching region.
         match_score : float
             The score for a match between two characters.
+        case_sensitive : bool
+            Whether letters of different case are distinct characters.  By default
+            they are not: both texts are lowercased character by character before
+            the alignment (a letter whose lowercase form is longer, such as ``İ``,
+            is kept as is, so that the offsets of the regions stay those of the
+            original texts), and a change of casing costs nothing.
 
         """
 
@@ -209,6 +232,7 @@ class LocalAligner:
         self.verbose = verbose
         self.max_length_one_pass = max_length_one_pass
         self.min_region_length = min_region_length
+        self.case_sensitive = case_sensitive
 
         # We also use a cache to store results of alignments between pairs of texts, to avoid redundant computations.
         self.cache: Dict[Tuple[str, str], AlignmentResult] = {}
@@ -281,6 +305,8 @@ class LocalAligner:
             print("Converting strings to codepoints", end="...", flush=True)
         seq1_cp = np.frombuffer(text1.encode("utf-32le"), dtype=np.uint32)
         seq2_cp = np.frombuffer(text2.encode("utf-32le"), dtype=np.uint32)
+        if not self.case_sensitive:
+            seq1_cp, seq2_cp = lowercase_codepoints(seq1_cp), lowercase_codepoints(seq2_cp)
         if self.verbose:
             print("done")
 

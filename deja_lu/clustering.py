@@ -1,10 +1,12 @@
 """Extracting text-reuse edges between the documents of a final forward index.
 
 The goal is a *provenance graph* of the corpus: which documents share which passage.
-This module produces its **edges**: for every document ``d``, one record per passage
-it shares with another document ``e``, with the passage's span in both documents
-(:data:`EDGE_DTYPE`; character offsets, the end being an estimate, see
-``comparators.approximate_ends``).  Grouping edges into clusters is a later step.
+This module produces its **edges**: for every document ``d``, one record per region
+of ``d`` shared with an earlier document ``e``, with the passage's span in both
+documents (:data:`EDGE_DTYPE`; character offsets, the end being bracketed by a
+strict and a loose bound, see ``comparators.CHAIN_DTYPE``).  A passage shared by several documents yields a
+star of edges around its member of smallest id, not a clique.  Grouping edges into
+clusters is a later step.
 
 Algorithm, per document ``d``
 -----------------------------
@@ -19,9 +21,10 @@ Algorithm, per document ``d``
    ``omega`` consecutive eligible fingerprints over the document and keeps the least
    common one of each window — the rarest fingerprints have the fewest
    coincidental sharers.  :class:`AllFingerprints` lets every eligible
-   fingerprint be a seed.
+   fingerprint be a seed.  A seed is an occurrence: it keeps its position.
 3. **Votes**.  The *head* of a seed's posting list (the ``head_length`` smallest ids
-   of the documents containing it, from the index) casts one vote per document.
+   of the documents containing it, from the index) casts one vote per document
+   with a smaller id than ``d``.
    With pseudo-random doc ids, the heads of every seed of a passage shared by
    several documents all point at the same few members, the ones with the smallest
    ids, so these gather several votes while coincidental sharers get one.
@@ -30,18 +33,31 @@ Algorithm, per document ``d``
    documents is strong evidence of reuse on its own, sharing one found in
    thousands is not, and in a large corpus a seed's head is mostly coincidental
    sharers unless the seed is rare.
-4. **Targets**.  The documents with votes adding up to at least ``min_votes`` and
-   a smaller id than ``d``, by decreasing votes, at most ``max_targets`` of them.  Comparing only
-   with smaller ids emits every edge exactly once: the member with the smallest id
-   of a passage is reached by all the others and does not need to look for them.
-5. **Chains**.  ``d`` is compared with each target by
-   :meth:`comparators.FingerprintChainComparator.chains_of_entries`: the shared
+   Votes are *local*: the score of a candidate is the largest total of votes cast
+   by seeds lying within ``min_fragment_length`` characters of each other
+   (:func:`_local_scores`), as the seeds of a shared passage are, while those of a
+   merely similar document are scattered.
+4. **Targets, one region at a time**.  A candidate *qualifies* when it scores at
+   least ``min_votes``.  ``d`` is compared with its smallest qualifying candidate
+   (:meth:`comparators.FingerprintChainComparator.chains_of_entries`: the shared
    fingerprints are clustered in position space, and each cluster heavy enough
-   for ``(min_fragment_length, min_probability)`` is a shared passage.
-6. One edge per chain.
+   for ``(min_fragment_length, min_probability)`` is a shared passage, a *chain*);
+   the seeds of ``d`` inside the chains found *die* and stop voting, and ``d``
+   is compared with its smallest qualifying candidate again, until none is left
+   or ``max_targets`` comparisons have been made.  Comparing only with smaller
+   ids, smallest first, links every shared region of ``d`` to the *hub* of its
+   passage, the member with the smallest id, which all the others reach: the
+   edges of a passage form a star.  The other members, whose votes came from the
+   same seeds, are no longer candidates once the hub has been found, and a
+   passage nested in a larger one (a quote inside a copied article) keeps its
+   own edge, as its hub comes first and the larger chain still holds live seeds
+   outside it.  A failed comparison kills nothing.
+5. One edge per chain holding a live seed (a chain whose seeds have all died has
+   already been reported, with the hub, from a candidate of smaller id).
 
-Documents are processed in batches, so that the heads of all their seeds and the
-forward entries of all their targets are read in two sorted batch reads.
+Documents are processed in batches, so that the heads of all their seeds are read
+in one sorted batch read, and the forward entries of their targets in one such
+read per round.
 
 Distribution and output
 -----------------------
@@ -71,19 +87,22 @@ import numpy as np
 from numba import njit
 
 from . import index_builder
-from .comparators import DEFAULT_OFFSET_THRESHOLD, DEFAULT_POSITION_THRESHOLD, FingerprintChainComparator
+from .comparators import DEFAULT_EDIT_RATE, DEFAULT_OFFSET_THRESHOLD, DEFAULT_POSITION_THRESHOLD, FingerprintChainComparator
 from .indexes import DOC_ID_DTYPE, ForwardIndex
 
 EDGE_DTYPE = np.dtype(
     [
         ("doc", DOC_ID_DTYPE),
         ("other", DOC_ID_DTYPE),  # other < doc
-        # Character spans [start, approx_end) of the passage in each document; the
-        # end is an estimate (see comparators.approximate_ends).
+        # Character span of the passage in each document: it starts at ``start``
+        # and ends between ``strict_end`` (the passage certainly reaches it) and
+        # ``loose_end`` (it does not reach it); see comparators.CHAIN_DTYPE.
         ("doc_start", np.uint32),
-        ("doc_approx_end", np.uint32),
+        ("doc_strict_end", np.uint32),
+        ("doc_loose_end", np.uint32),
         ("other_start", np.uint32),
-        ("other_approx_end", np.uint32),
+        ("other_strict_end", np.uint32),
+        ("other_loose_end", np.uint32),
         ("weight", np.float32),  # chain weight (see FingerprintChainComparator)
     ]
 )
@@ -102,6 +121,12 @@ class ClusteringParams:
     min_fragment_length, min_probability : float
         A chain is a shared passage if its weight gives at least ``min_probability``
         for a passage of ``min_fragment_length`` characters (defaults 1000, 0.5).
+        ``min_fragment_length`` is also the span within which votes add up.
+    edit_rate : float
+        Tolerated word-edit rate of the probability model (default 0.05; see
+        :class:`comparators.FingerprintChainComparator`).  With
+        ``min_fragment_length`` and ``min_probability`` it sets the chain weight
+        threshold.
     head_length : int or None
         Number of posting head entries voting per seed (default: the index's ``K``).
     votes : str
@@ -109,14 +134,16 @@ class ClusteringParams:
         (:class:`RarityVotes`: 1 for a seed found in two documents, decreasing to
         0 at ``max_df``).
     min_votes : float
-        Total vote weight a document needs to be compared with (default 2).  With
+        Vote weight, from seeds within ``min_fragment_length`` characters of each
+        other, a document needs to be compared with (default 2).  With
         ``votes="rarity"`` it counts rarest-possible seeds: ``1`` lets a single
         seed shared by two documents suffice, while seeds of document frequency
         ``sqrt(2 * max_df)`` (weight 0.5) must come in pairs.
     max_df : int
         Fingerprints found in more documents are ignored (boilerplate; default 10 000).
     max_targets : int
-        Comparisons per document at most (default 50).
+        Comparisons per document at most (default 50); a region found with one
+        candidate is not looked for in the others, so most documents need few.
     seeds : str
         Seed extractor: ``"window"`` (:class:`WindowMinDf`) or ``"all"``
         (:class:`AllFingerprints`).
@@ -135,6 +162,7 @@ class ClusteringParams:
 
     min_fragment_length: float = 1000.0
     min_probability: float = 0.5
+    edit_rate: float = DEFAULT_EDIT_RATE
     head_length: Optional[int] = None
     votes: str = "count"
     min_votes: float = 2.0
@@ -159,6 +187,8 @@ class ClusteringParams:
                 raise ValueError(f"{name} must be at least 1")
         if not self.min_votes > 0:
             raise ValueError("min_votes must be positive")
+        if not 0.0 <= self.edit_rate < 1.0:
+            raise ValueError("edit_rate must lie in [0, 1)")
         if self.head_length is not None and self.head_length < 1:
             raise ValueError("head_length must be at least 1")
         if self.votes == "rarity" and self.max_df <= MIN_SEED_DF:
@@ -175,6 +205,7 @@ class ClusteringParams:
         return FingerprintChainComparator(
             index,
             rarity_weighted=self.rarity_weighted,
+            edit_rate=self.edit_rate,
             position_threshold=self.position_threshold,
             offset_threshold=self.offset_threshold,
             min_cluster_size=self.min_cluster_size,
@@ -193,11 +224,11 @@ class ClusteringParams:
 
 
 class SeedExtractor:
-    """Chooses which fingerprints of a document cast votes.
+    """Chooses which fingerprint occurrences of a document cast votes.
 
     ``select(fp_ids, df)`` takes the fingerprint ids of a document in position order
-    and their document frequencies, and returns the ids of the seeds (duplicates
-    allowed; they are removed by the caller).
+    and their document frequencies, and returns the increasing indices of the seeds
+    in these arrays (a seed is an occurrence, with its position).
     """
 
     def __init__(self, params: ClusteringParams):
@@ -215,7 +246,7 @@ class AllFingerprints(SeedExtractor):
     """Every eligible fingerprint is a seed."""
 
     def select(self, fp_ids: np.ndarray, df: np.ndarray) -> np.ndarray:
-        return fp_ids[self.eligible(df)]
+        return np.flatnonzero(self.eligible(df))
 
 
 class WindowMinDf(SeedExtractor):
@@ -227,14 +258,14 @@ class WindowMinDf(SeedExtractor):
         self.omega = params.omega
 
     def select(self, fp_ids: np.ndarray, df: np.ndarray) -> np.ndarray:
-        keep = self.eligible(df)
-        return _window_min_df(fp_ids[keep].astype(np.int64), df[keep].astype(np.int64), self.omega)
+        keep = np.flatnonzero(self.eligible(df))
+        return keep[_window_min_df(fp_ids[keep].astype(np.int64), df[keep].astype(np.int64), self.omega)]
 
 
 @njit(cache=True, nogil=True)
 def _window_min_df(fp_ids: np.ndarray, df: np.ndarray, omega: int) -> np.ndarray:
-    """Distinct minima of ``(df, fp_id)`` over each window of ``omega`` entries (one
-    window if there are fewer), in order of first selection."""
+    """Indices of the distinct minima of ``(df, fp_id)`` over each window of ``omega``
+    entries (one window if there are fewer), in increasing order."""
     n = len(fp_ids)
     if n == 0:
         return np.empty(0, np.int64)
@@ -248,7 +279,7 @@ def _window_min_df(fp_ids: np.ndarray, df: np.ndarray, omega: int) -> np.ndarray
             if df[i] < df[best] or (df[i] == df[best] and fp_ids[i] < fp_ids[best]):
                 best = i
         if best != last:  # the same minimum spans consecutive windows
-            out[count] = fp_ids[best]
+            out[count] = best
             count += 1
             last = best
     return out[:count]
@@ -305,6 +336,28 @@ class RarityVotes(VoteWeighting):
 VOTE_WEIGHTINGS = {"count": CountVotes, "rarity": RarityVotes}
 
 
+@njit(cache=True, nogil=True)
+def _local_scores(group: np.ndarray, position: np.ndarray, weight: np.ndarray, span: float, n_groups: int) -> np.ndarray:
+    """Local vote score of every group: the largest sum of weights over the votes of
+    the group lying within ``span`` characters of each other.  ``group`` must be
+    non-decreasing and ``position`` increasing within each group; groups without
+    votes score 0."""
+    out = np.zeros(n_groups)
+    j = 0
+    acc = 0.0
+    for i in range(len(group)):
+        if i > 0 and group[i] != group[i - 1]:
+            j = i
+            acc = 0.0
+        acc += weight[i]
+        while position[i] - position[j] > span:
+            acc -= weight[j]
+            j += 1
+        if acc > out[group[i]]:
+            out[group[i]] = acc
+    return out
+
+
 # ---------------------------------------------------------------------------
 # Edge extraction over a doc id range
 # ---------------------------------------------------------------------------
@@ -319,73 +372,167 @@ def cluster_range(
 ) -> np.ndarray:
     """Edges of the documents with ids in ``[lo, hi)``, as an ``EDGE_DTYPE`` array
     ordered by ``doc``.  ``index`` must have dropped its singletons (``min_df >= 2``)."""
-    if index.min_df < 2:
-        raise ValueError(
-            "the clustering needs a compact index (singletons dropped, min_df >= 2); "
-            "see index_builder.finalise_index or build_index(compact_index=True)"
-        )
-    extractor = params.seed_extractor()
-    weighting = params.vote_weighting()
-    head_length = params.head_length or index.K
-    if head_length > index.K:
-        raise ValueError(f"head_length {head_length} exceeds the index's head length {index.K}")
+    return cluster_docs(index, comparator, np.arange(lo, hi), params)
+
+
+def cluster_docs(
+    index: ForwardIndex,
+    comparator: FingerprintChainComparator,
+    doc_ids: np.ndarray,
+    params: ClusteringParams,
+) -> np.ndarray:
+    """Edges of the documents ``doc_ids`` (internal ids, any order, in batches of
+    ``params.batch_size``), as an ``EDGE_DTYPE`` array ordered by ``doc``.
+    ``index`` must have dropped its singletons (``min_df >= 2``)."""
+    extractor, weighting, head_length = _check_run(index, params)
     threshold = comparator.min_score(params.min_fragment_length, params.min_probability)
+    doc_ids = np.unique(np.asarray(doc_ids, dtype=np.int64))
     chunks = []
-    for start in range(lo, hi, params.batch_size):
+    for start in range(0, len(doc_ids), params.batch_size):
         chunks.append(
             _cluster_batch(
-                index, comparator, extractor, weighting, start, min(start + params.batch_size, hi), params, head_length, threshold
+                index, comparator, extractor, weighting, doc_ids[start : start + params.batch_size], params, head_length, threshold
             )
         )
     return np.concatenate(chunks) if chunks else np.empty(0, dtype=EDGE_DTYPE)
 
 
-def _cluster_batch(index, comparator, extractor, weighting, lo, hi, params, head_length, threshold) -> np.ndarray:
-    """:func:`cluster_range` for one batch of documents (two batched reads)."""
-    docs = np.arange(lo, hi)
-    entries = index.forward_batch(docs)
+def _check_run(index: ForwardIndex, params: ClusteringParams):
+    """The seed extractor, vote weighting and head length of a run, after checking
+    that the index suits it."""
+    if index.min_df < 2:
+        raise ValueError(
+            "the clustering needs a compact index (singletons dropped, min_df >= 2); "
+            "see index_builder.finalise_index or build_index(compact_index=True)"
+        )
+    head_length = params.head_length or index.K
+    if head_length > index.K:
+        raise ValueError(f"head_length {head_length} exceeds the index's head length {index.K}")
+    return params.seed_extractor(), params.vote_weighting(), head_length
 
-    # Seeds of every document (their df gathered once, in increasing order), then
-    # the heads of all of them in one read.
+
+VOTES_DTYPE = np.dtype([("doc", DOC_ID_DTYPE), ("candidate", DOC_ID_DTYPE), ("votes", np.float64)])
+
+
+def candidate_votes(index: ForwardIndex, doc_ids: np.ndarray, params: ClusteringParams) -> np.ndarray:
+    """The candidates of the documents ``doc_ids`` before any comparison: every
+    ``(doc, candidate)`` pair that received a vote, with its local vote score (step
+    3 of the module docstring, all seeds alive), as a ``VOTES_DTYPE`` array.  A
+    candidate qualifies when ``votes >= params.min_votes``.  For diagnostics: it
+    tells whether a document missed by the clustering was never a candidate or was
+    compared and rejected."""
+    extractor, weighting, head_length = _check_run(index, params)
+    doc_ids = np.unique(np.asarray(doc_ids, dtype=np.int64))
+    chunks = []
+    for start in range(0, len(doc_ids), params.batch_size):
+        docs = doc_ids[start : start + params.batch_size]
+        entries = index.forward_batch(docs)
+        _, _, owner, voters, position, weight, doc_of_seed = _votes(index, extractor, weighting, docs, entries, head_length)
+        pair, pair_of_vote = np.unique(doc_of_seed[owner] * index.num_documents + voters, return_inverse=True)
+        scores = _local_scores(pair_of_vote, position, weight, params.min_fragment_length, len(pair))
+        out = np.empty(len(pair), dtype=VOTES_DTYPE)
+        out["doc"], out["candidate"] = np.divmod(pair, index.num_documents)
+        out["doc"] = docs[out["doc"]]
+        out["votes"] = scores
+        chunks.append(out)
+    return np.concatenate(chunks) if chunks else np.empty(0, dtype=VOTES_DTYPE)
+
+
+def _votes(index, extractor, weighting, docs, entries, head_length):
+    """Seeds of the documents ``docs`` (forward entries ``entries``) and the votes
+    they receive: ``(seeds, seed_bounds, owner, voters, position, weight,
+    doc_of_seed)`` where the seeds of document ``i`` are
+    ``seeds[seed_bounds[i]:seed_bounds[i + 1]]`` and vote ``v`` is cast by seed
+    ``owner[v]`` (at ``position[v]``, weighing ``weight[v]``) for candidate
+    ``voters[v]``; votes are sorted by (document, candidate, position)."""
+    # Seeds of every document, with their positions (df gathered once, in increasing order).
     fps = [e["fp"] for e in entries]
     unique_fps, inverse = np.unique(np.concatenate(fps), return_inverse=True)
-    unique_df = index.df[unique_fps]
-    dfs = np.split(unique_df[inverse], np.cumsum([len(f) for f in fps])[:-1])
-    seeds_of_doc = [np.unique(extractor.select(fp, df)) for fp, df in zip(fps, dfs)]
-    seeds = np.concatenate(seeds_of_doc)
-    doc_of_seed = np.repeat(np.arange(len(docs)), [len(s) for s in seeds_of_doc])
-    weight_of_seed = weighting(unique_df[np.searchsorted(unique_fps, seeds.astype(unique_fps.dtype))])
-    voters, owner = index.heads_flat(seeds, head_length)
+    dfs = np.split(index.df[unique_fps][inverse], np.cumsum([len(f) for f in fps])[:-1])
+    picks = [extractor.select(fp, df) for fp, df in zip(fps, dfs)]
+    seeds = np.concatenate([e[p] for e, p in zip(entries, picks)])
+    seed_bounds = np.cumsum([0] + [len(p) for p in picks])  # seeds of document i: [bounds[i], bounds[i + 1])
+    doc_of_seed = np.repeat(np.arange(len(docs)), np.diff(seed_bounds))
+    weight_of_seed = weighting(np.concatenate([df[p] for df, p in zip(dfs, picks)]))
 
-    # Votes: each document of a seed's head votes for the pair (document, candidate)
-    # with the seed's weight.  Per document, keep the candidates with enough votes
-    # and a smaller id, by decreasing votes, at most max_targets of them.
+    # Votes: each document of a seed's head with a smaller id than the seed's
+    # document, sorted by (document, candidate, position) so that the votes of a pair
+    # are a run in position order.
+    voters, owner = index.heads_flat(seeds["fp"], head_length)
+    keep = voters < docs[doc_of_seed[owner]]
+    owner, voters = owner[keep], voters[keep].astype(np.int64)
+    position = seeds["position"][owner].astype(np.int64)
+    order = np.lexsort((position, voters, doc_of_seed[owner]))
+    owner, voters, position = owner[order], voters[order], position[order]
+    return seeds, seed_bounds, owner, voters, position, weight_of_seed[owner], doc_of_seed
+
+
+def _cluster_batch(index, comparator, extractor, weighting, docs, params, head_length, threshold) -> np.ndarray:
+    """:func:`cluster_docs` for one batch of documents (one batched read of the
+    forward entries and of the heads, then one batched read of targets per round)."""
     n = index.num_documents
-    pair, pair_of_vote = np.unique(doc_of_seed[owner] * n + voters.astype(np.int64), return_inverse=True)
-    votes = np.bincount(pair_of_vote, weights=weight_of_seed[owner], minlength=len(pair))
-    doc_idx, candidate = np.divmod(pair, n)
-    keep = (votes >= params.min_votes) & (candidate < docs[doc_idx])
-    order = np.lexsort((candidate[keep], -votes[keep], doc_idx[keep]))
-    doc_idx, candidate = doc_idx[keep][order], candidate[keep][order]
-    top = np.arange(len(doc_idx)) - np.searchsorted(doc_idx, doc_idx) < params.max_targets
-    doc_idx, targets = doc_idx[top], candidate[top]
+    entries = index.forward_batch(docs)
+    seeds, seed_bounds, owner, voters, position, weight, doc_of_seed = _votes(
+        index, extractor, weighting, docs, entries, head_length
+    )
+    pair, pair_of_vote = np.unique(doc_of_seed[owner] * n + voters, return_inverse=True)
+    doc_of_pair, candidate_of_pair = np.divmod(pair, n)
 
-    # Forward entries of all targets in one read, then the chains of every pair.
-    unique_targets, target_idx = np.unique(targets, return_inverse=True)
-    prepared_targets = [comparator.prepare(e) for e in index.forward_batch(unique_targets)]
-    prepared_docs = {i: comparator.prepare(entries[i]) for i in np.unique(doc_idx).tolist()}
+    # Rounds: every document is compared with its smallest untried candidate whose
+    # live votes add up locally to min_votes; the seeds inside the chains found die,
+    # so the other members of a passage already linked to its hub stop being
+    # candidates.  A chain is emitted only if it holds a live seed.
+    live_seed = np.ones(len(seeds), dtype=bool)
+    tried = np.zeros(len(pair), dtype=bool)
+    tries = np.zeros(len(docs), dtype=np.int64)
+    prepared_docs, prepared_targets = {}, {}
+    found = []
+    while True:
+        alive = np.flatnonzero(live_seed[owner] & ~tried[pair_of_vote])
+        scores = _local_scores(pair_of_vote[alive], position[alive], weight[alive], params.min_fragment_length, len(pair))
+        qualified = np.flatnonzero(scores >= params.min_votes)
+        chosen = qualified[np.unique(doc_of_pair[qualified], return_index=True)[1]]
+        chosen = chosen[tries[doc_of_pair[chosen]] < params.max_targets]
+        if not len(chosen):
+            break
+        tried[chosen] = True
+        tries[doc_of_pair[chosen]] += 1
+
+        targets = candidate_of_pair[chosen]
+        missing = [t for t in np.unique(targets).tolist() if t not in prepared_targets]
+        for t, e in zip(missing, index.forward_batch(missing)):
+            prepared_targets[t] = comparator.prepare(e)
+        for i, t in zip(doc_of_pair[chosen].tolist(), targets.tolist()):
+            if i not in prepared_docs:
+                prepared_docs[i] = comparator.prepare(entries[i])
+            chains = comparator.chains_of_prepared(prepared_docs[i], prepared_targets[t], threshold)
+            if not len(chains):
+                continue
+            s0, s1 = seed_bounds[i], seed_bounds[i + 1]
+            live = live_seed[s0:s1]
+            # The seeds of the passage: from its first matched k-gram up to, but
+            # excluding, the next fingerprint of the document (its loose end).
+            a = np.searchsorted(seeds["position"][s0:s1], chains["start1"])
+            b = np.searchsorted(seeds["position"][s0:s1], chains["loose_end1"])
+            live_before = np.concatenate(([0], np.cumsum(live)))
+            found.append((i, t, chains[live_before[b] > live_before[a]]))
+            for start, end in zip(a.tolist(), b.tolist()):
+                live[start:end] = False
+
     edges = []
-    for i, t, other in zip(doc_idx.tolist(), target_idx.tolist(), targets.tolist()):
-        chains = comparator.chains_of_prepared(prepared_docs[i], prepared_targets[t], threshold)
-        if len(chains):
-            rows = np.empty(len(chains), dtype=EDGE_DTYPE)
-            rows["doc"] = docs[i]
-            rows["other"] = other
-            rows["doc_start"], rows["doc_approx_end"] = chains["start1"], chains["approx_end1"]
-            rows["other_start"], rows["other_approx_end"] = chains["start2"], chains["approx_end2"]
-            rows["weight"] = chains["weight"]
-            edges.append(rows)
-    return np.concatenate(edges) if edges else np.empty(0, dtype=EDGE_DTYPE)
+    for i, other, chains in found:
+        rows = np.empty(len(chains), dtype=EDGE_DTYPE)
+        rows["doc"] = docs[i]
+        rows["other"] = other
+        for side, which in (("doc", "1"), ("other", "2")):
+            for bound in ("start", "strict_end", "loose_end"):
+                rows[f"{side}_{bound}"] = chains[f"{bound}{which}"]
+        rows["weight"] = chains["weight"]
+        edges.append(rows)
+    if not edges:
+        return np.empty(0, dtype=EDGE_DTYPE)
+    out = np.concatenate(edges)
+    return out[np.lexsort((out["other"], out["doc_start"], out["doc"]))]
 
 
 # ---------------------------------------------------------------------------
@@ -529,13 +676,16 @@ def read_edges(out_dir: str) -> np.ndarray:
 
 
 def edges_with_names(index: ForwardIndex, edges: np.ndarray) -> List[dict]:
-    """Edges as dictionaries with external document names, for inspection."""
+    """Edges as dictionaries with external document names, for inspection: the
+    spans are ``(start, strict_end)`` and the loose ends come separately."""
     return [
         {
             "doc": index.doc_name(int(e["doc"])),
             "other": index.doc_name(int(e["other"])),
-            "doc_span": (int(e["doc_start"]), int(e["doc_approx_end"])),
-            "other_span": (int(e["other_start"]), int(e["other_approx_end"])),
+            "doc_span": (int(e["doc_start"]), int(e["doc_strict_end"])),
+            "doc_loose_end": int(e["doc_loose_end"]),
+            "other_span": (int(e["other_start"]), int(e["other_strict_end"])),
+            "other_loose_end": int(e["other_loose_end"]),
             "weight": float(e["weight"]),
         }
         for e in edges

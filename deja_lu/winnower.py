@@ -8,6 +8,7 @@ efficient array operations.
 """
 
 import re
+import unicodedata
 from typing import Dict, List, Tuple
 
 import numpy as np
@@ -18,10 +19,25 @@ HASH_METHOD = "polynomial64-fmix64"
 # document string, of the first token of its k-gram.  Recorded in the index
 # metadata so that an index built when positions were token indices is refused.
 POSITIONS = "char"
+# How documents are tokenised (see Winnower.tokenize_with_offsets).  Recorded in
+# the index metadata, like HASH_METHOD, so that an index built with another
+# tokenisation (whose fingerprints are incomparable) is refused.
+TOKENIZATION = "words-nfkc-casefold"
 ROLLING_BASE64 = 0x9E3779B185EBCA87
 
-_TOKEN = re.compile(r"\S+")
-_PUNCTUATION = re.compile(r"[^\w\s]", flags=re.UNICODE)
+# A word: a run of word characters, possibly joined by apostrophes or hyphens
+# (it's, e-post, Nord-Norge).  Any other character separates words, so that text
+# whose whitespace was lost at a block boundary ("end.Next") is still split.
+# Combining marks are word characters here, which ``\w`` does not grant them: a
+# decomposed accent (``e`` + U+0301) must stay in its word for NFKC to recompose it.
+_COMBINING = "\u0300-\u036f\u1ab0-\u1aff\u1dc0-\u1dff\u20d0-\u20ff\ufe20-\ufe2f"
+_WORD = re.compile(rf"[\w{_COMBINING}]+(?:['’\-][\w{_COMBINING}]+)*")
+
+
+def normalize_token(token: str) -> str:
+    """The canonical form of a token: NFKC-normalised, casefolded, with the
+    typographic apostrophe folded into the ASCII one."""
+    return unicodedata.normalize("NFKC", token).casefold().replace("’", "'")
 
 
 class Winnower:
@@ -31,9 +47,8 @@ class Winnower:
     def __init__(
         self,
         length: int = 5,
-        window_size: int = 6,
+        window_size: int = 8,
         base: int = ROLLING_BASE64,
-        punctuation=False,
     ):
         """Initialize the Winnower with specified parameters.
 
@@ -41,7 +56,6 @@ class Winnower:
             length: The length of k-grams for fingerprinting.
             window_size: The size of the window for winnowing.
             base: Odd base for the polynomial rolling hash modulo 2**64.
-            punctuation: Whether to include punctuation in the tokenization.
 
         """
         if length < 1 or window_size < 1:
@@ -57,7 +71,6 @@ class Winnower:
         self.length = length
         self.window_size = window_size
         self.base = int(base)
-        self.punctuation = punctuation
 
     def get_winnowed_fingerprints(self, document: str) -> Tuple[np.ndarray, np.ndarray]:
         """Compute winnowed fingerprints for the given document string.
@@ -96,9 +109,9 @@ class Winnower:
             "length": self.length,
             "window_size": self.window_size,
             "base": self.base,
-            "punctuation": self.punctuation,
             "hash_method": HASH_METHOD,
             "positions": POSITIONS,
+            "tokenization": TOKENIZATION,
         }
 
     @classmethod
@@ -115,11 +128,16 @@ class Winnower:
                 "character offsets).  Indexes built when positions were token indices must be "
                 "rebuilt from source; changing metadata alone cannot convert positions."
             )
+        if meta.get("tokenization") != TOKENIZATION:
+            raise ValueError(
+                f"Unsupported or missing tokenization: {meta.get('tokenization')!r} (expected "
+                f"{TOKENIZATION!r}).  Indexes built with another tokenisation must be rebuilt from "
+                "source; their fingerprints are not comparable."
+            )
         return cls(
             length=meta["length"],
             window_size=meta["window_size"],
             base=meta["base"],
-            punctuation=meta["punctuation"],
         )
 
     def get_winnowed_fingerprints_batch(
@@ -146,24 +164,22 @@ class Winnower:
     def tokenize_with_offsets(self, document: str) -> Tuple[List[str], np.ndarray]:
         """Split the document into tokens, with the character offset of each.
 
-        Tokens are the maximal runs of non-whitespace characters; unless
-        ``punctuation`` is set, the punctuation (non-word characters) inside each run
-        is removed and runs made only of punctuation are dropped.  The offset of a
-        token is the index in ``document`` of the first character of its run,
-        punctuation included.
+        A token is a *word*: a maximal run of word characters (letters, digits,
+        underscore), possibly joined by apostrophes or hyphens (``it's``, ``e-post``).
+        Any other character separates words, so punctuation never enters a token and
+        words glued by a lost space (``end.Next``) are still split.  Each token is
+        then normalised (:func:`normalize_token`: NFKC, casefold, ``’`` to ``'``), so
+        that casing and typographic variants hash alike.  The offset of a token is
+        the index in ``document`` of the first character of its word: normalisation
+        is applied per token and never shifts the offsets.
 
         Returns:
             The list of tokens and an int64 array of their offsets, increasing.
         """
         tokens: List[str] = []
         starts: List[int] = []
-        for match in _TOKEN.finditer(document):
-            token = match.group()
-            if not self.punctuation:
-                token = _PUNCTUATION.sub("", token)
-                if not token:
-                    continue
-            tokens.append(token)
+        for match in _WORD.finditer(document):
+            tokens.append(normalize_token(match.group()))
             starts.append(match.start())
         return tokens, np.array(starts, dtype=np.int64)
 
@@ -231,7 +247,8 @@ def winnow(
     sequence of fingerprint values. The algorithm slides a window of the specified size
     over the fingerprint values, selects the minimum value in each window, and emits it
     as a representative fingerprint if its position is different from the last emitted
-    one.
+    one.  A sequence shorter than the window is one window: its minimum is selected,
+    so that a short document still has a fingerprint.
 
     Args:
         fingerprint_values: A NumPy array of fingerprint values computed from the document.
@@ -244,8 +261,9 @@ def winnow(
 
     """
     n = len(fingerprint_values)
-    if window_size <= 0 or n == 0 or window_size > n:
+    if window_size <= 0 or n == 0:
         return np.empty(0, dtype=fingerprint_values.dtype), np.empty(0, dtype=np.int32)
+    window_size = min(window_size, n)
 
     # The maximum number of winnowed fingerprints is n - window_size + 1 (one per window), but we may emit
     # fewer due to duplicates. We preallocate arrays of this maximum size and keep track of how many we

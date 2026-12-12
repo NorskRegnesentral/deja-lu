@@ -167,6 +167,32 @@ def test_edit_keeps_score_above_threshold(positive_generator):
     assert positive_generator.aligner.get_largest_region_score(passage, edited) == score
 
 
+def test_casing_edits_are_rare_and_free_for_the_oracle(positive_generator):
+    weights = positive_generator.edit_weights
+    assert len(weights) == len(positive_generator.edit_functions) and weights.sum() == pytest.approx(1.0)
+    casing = positive_generator.edit_functions.index(positive_generator.change_casing)
+    assert weights[casing] < min(np.delete(weights, casing))
+    text = positive_generator.select_passage(positive_generator.corpus.data[0]["text"])
+    recased = positive_generator.change_casing(text)
+    assert recased != text and recased.lower() == text.lower()
+    # The oracle is case-insensitive: a casing change keeps the full score.
+    aligner = positive_generator.aligner
+    assert aligner.get_largest_region_score(text, recased) == aligner.get_largest_region_score(text, text)
+    strict = testdocs.aligner.LocalAligner(case_sensitive=True)
+    assert strict.get_largest_region_score(text, recased) < strict.get_largest_region_score(text, text)
+    # The regions keep the offsets of the original texts, whatever the case.
+    region = aligner.run("xx " + text.upper(), text).regions[0]
+    assert (region["start1"], region["end1"], region["start2"], region["end2"]) == (3, 3 + len(text), 0, len(text))
+
+
+def test_lowercase_codepoints_preserves_length():
+    text = "Straße İstanbul ÀB"
+    folded = testdocs.aligner.lowercase_codepoints(np.frombuffer(text.encode("utf-32le"), dtype=np.uint32))
+    assert len(folded) == len(text)
+    assert "".join(map(chr, folded.tolist())) == "straße İstanbul àb"  # İ has a two-codepoint lowercase: kept
+    assert len(testdocs.aligner.lowercase_codepoints(np.empty(0, dtype=np.uint32))) == 0
+
+
 def test_pad_before_and_after(positive_generator):
     text = "Central passage of the test document."
     padded, meta = positive_generator.pad(text)
@@ -210,6 +236,13 @@ def test_append_until_stops_when_corpus_exhausted(tmp_path):
 
     testdocs._append_until(str(path), 5, make_doc)
     assert testdocs.count_lines(str(path)) == 2
+
+
+def test_append_until_stop_condition(tmp_path):
+    path = tmp_path / "out.jsonl"
+    produced = iter([{"id": "a"}, {"id": "b"}, {"id": "c"}])
+    testdocs._append_until(str(path), 5, lambda: next(produced), stop=lambda: testdocs.count_lines(str(path)) >= 1)
+    assert testdocs.count_lines(str(path)) == 1
 
 
 def test_append_until_skips_sources_used_by_other_jobs(tmp_path):

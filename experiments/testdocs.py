@@ -7,13 +7,14 @@ Whether two texts share a segment is decided by an oracle: the Smith-Waterman (S
 of their best local alignment (see ``experiments/aligner.py``).
 
 Positive test documents
-    1. A passage of about ``sw_threshold`` characters (plus a small slack of 5 %) is
-       taken from a corpus document, at sentence boundaries.
-    2. Random surface edits are applied to it one at a time (hyphenation, casing
-       changes, boilerplate insertions, switches of unicode normalisation), until the
-       next edit would bring the SW score with the original passage below
-       ``sw_threshold``.  The score of the positives thus lands just above the
-       threshold, which only leaves room for a handful of edits.
+    1. A passage of about ``sw_threshold`` characters (default 1000, plus a small
+       slack of 5 %) is taken from a corpus document, at sentence boundaries.
+    2. Random surface edits are applied to it one at a time (hyphenation, boilerplate
+       insertions, switches of unicode normalisation and, more rarely, casing changes,
+       which the case-insensitive oracle does not even see), until the next edit
+       would bring the SW score with the original passage below ``sw_threshold``.
+       The score of the positives thus lands just above the threshold, which only
+       leaves room for a handful of edits.
     3. The edited passage is padded, before and after, with text from documents that
        are *not* in the corpus, up to the length of the negatives.
 
@@ -38,7 +39,7 @@ line, half positives and half negatives) is built from a corpus in one call::
         '/path/to/corpus_dir',              # corpus file(s): .jsonl, .jsonl.gz, .jsonl.zst
         'eval_data/outofcorpus_sample.jsonl',  # texts NOT in the corpus (pads the positives)
         'eval_data/test_documents.jsonl',
-        nb_docs=2000, pos_sw_threshold=2000, neg_sw_threshold=200)"
+        nb_docs=2000, pos_sw_threshold=1000, neg_sw_threshold=200)"
 
 Each step can also be run on its own (for instance to spread the LLM-based negatives
 over several GPU jobs appending to the same file), using the same intermediate files:
@@ -46,20 +47,22 @@ over several GPU jobs appending to the same file), using the same intermediate f
     1. ``sample_corpus(corpus, nb_docs, 'corpus_sample.jsonl')``
     2. ``generate_negatives('corpus_sample.jsonl', 'negatives.jsonl', 1000, sw_threshold=200)``
     3. ``generate_positives('corpus_sample.jsonl', 'outofcorpus.jsonl', 'positives.jsonl',
-       1000, sw_threshold=2000, target_length='negatives.jsonl')``
+       1000, sw_threshold=1000, target_length='negatives.jsonl')``
     4. ``merge_test_documents('positives.jsonl', 'negatives.jsonl', 'test_documents.jsonl', 2000)``
 
 ``build_test_documents`` is resumable: it reuses the intermediate files of its work
 directory and only tops up the negatives / positives files to the required number of
-documents.  Several jobs can also run it concurrently with the same arguments (e.g.
-several GPU jobs submitted at once) to speed up the generation: they share the
-intermediate files, which are written under file locks, and the first job to finish
-writes the merged file.
+documents; the work directory is deleted once the final file is written.  Several
+jobs can also run it concurrently with the same arguments (e.g. several GPU jobs
+submitted at once) to speed up the generation: they share the intermediate files,
+which are written under file locks, and the first job to finish writes the merged
+file (the others then stop).
 """
 
 import os
 import random
 import re
+import shutil
 from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple, Union
 
 import filelock
@@ -129,7 +132,7 @@ def build_test_documents(
     out_of_corpus_sample: str,
     output_path: str,
     nb_docs: int = 2000,
-    pos_sw_threshold: float = 2000,
+    pos_sw_threshold: float = 1000,
     neg_sw_threshold: float = 200,
     nb_corpus_docs: int = 10_000,
     work_dir: Optional[str] = None,
@@ -137,6 +140,7 @@ def build_test_documents(
     seed: Optional[int] = None,
     min_doc_length: int = 3_000,
     max_doc_length: int = 15_000,
+    keep_work_dir: bool = False,
 ) -> str:
     """Build a JSONL file of nb_docs test documents (half positives and half negatives)
     from a corpus in one call, chaining sample_corpus, generate_negatives,
@@ -147,7 +151,9 @@ def build_test_documents(
     already has nb_corpus_docs documents, and the negatives / positives files are only
     topped up to the required number of documents.  A run can thus be interrupted and
     restarted, or complemented by other jobs appending to the same intermediate files
-    with generate_negatives / generate_positives.
+    with generate_negatives / generate_positives.  Once the merged file is written,
+    work_dir is deleted (unless keep_work_dir is True); nothing is done if output_path
+    already holds nb_docs test documents (delete it to regenerate them).
 
     Args:
         corpus: corpus file (.jsonl, .jsonl.gz, .jsonl.zst), directory of corpus files,
@@ -164,18 +170,27 @@ def build_test_documents(
         llm_model: LLM used to rewrite the negatives (see Paraphraser).
         seed: seed of the final sampling and shuffling.
         min_doc_length, max_doc_length: see sample_corpus.
+        keep_work_dir: keep the intermediate files after the merge.
 
     The positives are padded to the median length of the negatives.  Several jobs can
     run this function concurrently on the same output_path (and work_dir) to speed up
-    the generation: they share the intermediate files and the first to finish writes
-    the merged file.  Returns output_path.
+    the generation: they share the intermediate files, the first to finish writes
+    the merged file and deletes work_dir, and the others stop as soon as they notice
+    it.  Returns output_path.
     """
     if work_dir is None:
         stem = os.path.splitext(os.path.abspath(output_path))[0]
         work_dir = f"{stem}_work"
-    os.makedirs(work_dir, exist_ok=True)
     nb_neg = nb_docs // 2
     nb_pos = nb_docs - nb_neg
+
+    def done() -> bool:
+        return count_lines(output_path) >= nb_docs
+
+    if done():
+        print(f"{output_path} already holds {nb_docs} test documents, nothing to do")
+        return output_path
+    os.makedirs(work_dir, exist_ok=True)
 
     corpus_sample = os.path.join(work_dir, "corpus_sample.jsonl")
     negatives_path = os.path.join(work_dir, f"negatives_sw{neg_sw_threshold:g}.jsonl")
@@ -195,8 +210,11 @@ def build_test_documents(
 
     print(f"[2/4] {nb_neg} negatives (SW < {neg_sw_threshold}): {negatives_path}", flush=True)
     generate_negatives(
-        corpus_sample=corpus_sample, output_path=negatives_path, nb_docs=nb_neg, sw_threshold=neg_sw_threshold, llm_model=llm_model
+        corpus_sample=corpus_sample, output_path=negatives_path, nb_docs=nb_neg, sw_threshold=neg_sw_threshold, llm_model=llm_model, stop=done
     )
+    if done():
+        print(f"{output_path} was completed by another job, stopping")
+        return output_path
     print(f"[3/4] {nb_pos} positives (SW >= {pos_sw_threshold}): {positives_path}", flush=True)
     generate_positives(
         corpus_sample=corpus_sample,
@@ -205,10 +223,22 @@ def build_test_documents(
         nb_docs=nb_pos,
         sw_threshold=pos_sw_threshold,
         target_length=negatives_path,
+        stop=done,
     )
+    if done():
+        print(f"{output_path} was completed by another job, stopping")
+        return output_path
 
     print(f"[4/4] Merging into {output_path}", flush=True)
-    return merge_test_documents(positives_path, negatives_path, output_path, nb_docs, seed)
+    merge_test_documents(positives_path, negatives_path, output_path, nb_docs, seed)
+    if not keep_work_dir:
+        print(f"Deleting the intermediate files of {work_dir}", flush=True)
+        shutil.rmtree(work_dir, ignore_errors=True)
+        try:
+            os.remove(f"{output_path}.lock")
+        except OSError:
+            pass
+    return output_path
 
 
 class CorpusExhausted(RuntimeError):
@@ -242,17 +272,20 @@ class Corpus:
                 )
 
     def sample_doc(
-        self, min_length: int = 1000, max_length: int = 50000, replace: bool = True
+        self, min_length: int = 1, max_length: Optional[int] = None, replace: bool = True
     ) -> dict:
         """Sample a document from the corpus whose text length lies within the given
-        bounds.  With replace=False, the document is removed from the corpus, so that
-        it is never sampled again.  Raises CorpusExhausted if no document fits."""
+        bounds (by default any non-empty document: the length bounds of the test
+        documents are applied when the corpus is sampled, see ``sample_corpus``).
+        With replace=False, the document is removed from the corpus, so that it is
+        never sampled again.  Raises CorpusExhausted if no document fits."""
         candidates = [
-            i for i, doc in enumerate(self.data) if min_length <= len(doc["text"]) <= max_length
+            i for i, doc in enumerate(self.data)
+            if min_length <= len(doc["text"]) and (max_length is None or len(doc["text"]) <= max_length)
         ]
         if not candidates:
             raise CorpusExhausted(
-                f"No document (left) of {min_length} to {max_length} characters in the corpus."
+                f"No document (left) of {min_length} to {max_length or 'any'} characters in the corpus."
             )
         idx = candidates[np.random.randint(len(candidates))]
         doc = self.data.pop(idx) if not replace else self.data[idx]
@@ -311,7 +344,7 @@ class PositiveGenerator:
         self,
         corpus: Corpus,
         other_corpus: Optional[Corpus] = None,
-        sw_threshold: float = 2000,
+        sw_threshold: float = 1000,
         target_length: int = 0,
         slack: Optional[float] = None,
     ):
@@ -336,13 +369,17 @@ class PositiveGenerator:
         if self.slack <= 0:
             raise ValueError("slack must be positive")
         self.dic = pyphen.Pyphen(lang="en")
-        self.aligner = aligner.LocalAligner()
+        self.aligner = aligner.LocalAligner()  # case-insensitive: casing changes cost nothing
+        # Edit types and their sampling weights.  Casing changes neither move the
+        # oracle score nor, since the winnower casefolds, the fingerprints: they are
+        # kept as a reality check but drawn rarely, to leave room for the others.
         self.edit_functions = [
             self.add_hyphenation,
             self.change_casing,
             self.add_boilerplate_segment,
             self.switch_normalisation,
         ]
+        self.edit_weights = np.array([0.3, 0.1, 0.3, 0.3])
 
     def sample(self) -> Optional[dict]:
         """Generate one positive test document: a passage of a random corpus document,
@@ -424,7 +461,7 @@ class PositiveGenerator:
         source = text
         accepted: Optional[Tuple[str, float, int]] = None
         for _ in range(max_attempts):
-            edit_function = self.edit_functions[np.random.randint(len(self.edit_functions))]
+            edit_function = self.edit_functions[np.random.choice(len(self.edit_functions), p=self.edit_weights)]
             edited = edit_function(text)
             if edited == text:
                 continue
@@ -882,6 +919,7 @@ def _append_until(
     nb_docs: Optional[int],
     make_doc: Callable[[], Optional[dict]],
     overwrite: bool = False,
+    stop: Optional[Callable[[], bool]] = None,
 ) -> str:
     """Call make_doc repeatedly and append its results to output_path (one JSON
     object per line) until the file holds at least nb_docs lines.
@@ -894,7 +932,9 @@ def _append_until(
     process is killed.  Documents returned as None are skipped, and exceptions raised
     by make_doc are logged and skipped so that a single pathological document does
     not bring down a long job, except CorpusExhausted which ends the loop (with a
-    warning if the file is still short).  Returns output_path.
+    warning if the file is still short).  The loop also ends, before each write, when
+    the optional stop condition holds (e.g. another job has already produced the
+    final file and deleted the intermediate ones).  Returns output_path.
     """
     if overwrite and os.path.exists(output_path):
         os.remove(output_path)
@@ -919,6 +959,9 @@ def _append_until(
             continue
         if doc is None:
             continue
+        if stop is not None and stop():
+            print(f"Stop condition met, no longer appending to {output_path}", flush=True)
+            return output_path
         with lock:
             source_id = doc.get("source_doc_id")
             if source_id is not None and source_id in used_source_ids(output_path):
@@ -1088,6 +1131,7 @@ def generate_negatives(
     llm_model: str = DEFAULT_LLM,
     max_rounds: int = 5,
     overwrite: bool = False,
+    stop: Optional[Callable[[], bool]] = None,
 ) -> str:
     """Step 2: generate negative test documents from the documents of corpus_sample
     and append them to output_path until it holds nb_docs lines.
@@ -1106,6 +1150,7 @@ def generate_negatives(
         llm_model: LLM used for the rewriting (see Paraphraser).
         max_rounds: maximum number of rewriting rounds of a document.
         overwrite: delete output_path first instead of appending to it.
+        stop: optional condition ending the generation early (see _append_until).
 
     Each line has the fields ``id``, ``text``, ``type`` ("negative"),
     ``source_doc_id``, ``source_text``, ``oracle_score``, ``ngram_overlap`` and
@@ -1121,7 +1166,7 @@ def generate_negatives(
         sw_threshold=sw_threshold,
         max_rounds=max_rounds,
     )
-    return _append_until(output_path, nb_docs, generator.sample, overwrite)
+    return _append_until(output_path, nb_docs, generator.sample, overwrite, stop)
 
 
 def generate_positives(
@@ -1129,9 +1174,10 @@ def generate_positives(
     out_of_corpus_sample: str,
     output_path: str,
     nb_docs: Optional[int] = 1000,
-    sw_threshold: float = 2000,
+    sw_threshold: float = 1000,
     target_length: Union[int, str, None] = None,
     overwrite: bool = False,
+    stop: Optional[Callable[[], bool]] = None,
 ) -> str:
     """Step 3: generate positive test documents from the documents of corpus_sample
     and append them to output_path until it holds nb_docs lines.
@@ -1155,6 +1201,7 @@ def generate_positives(
             negatives) means "the median text length of that file", so that the
             positives have the same length as the negatives; None disables padding.
         overwrite: delete output_path first instead of appending to it.
+        stop: optional condition ending the generation early (see _append_until).
 
     Each line has the fields ``id``, ``text``, ``type`` ("positive"),
     ``source_doc_id``, ``source_text``, ``oracle_score``, ``fragment_length``,
@@ -1177,7 +1224,7 @@ def generate_positives(
         sw_threshold=sw_threshold,
         target_length=target_length,
     )
-    return _append_until(output_path, nb_docs, generator.sample, overwrite)
+    return _append_until(output_path, nb_docs, generator.sample, overwrite, stop)
 
 
 def merge_test_documents(

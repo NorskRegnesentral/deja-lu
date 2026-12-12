@@ -11,6 +11,7 @@ from test_retrieval import LENGTH, SMALL_DOCS, WINDOW, write_corpus
 
 from deja_lu import clustering
 from deja_lu.index_builder import build_index
+from deja_lu.indexes import ForwardIndex
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "olivia"))
 import scripts  # noqa: E402
@@ -51,6 +52,30 @@ def test_parse_overrides():
 def test_index_dir_names_the_parameter_triplet():
     assert scripts._index_dir("/data/hplt/5_2.ab.jsonl.zst", 5, 6, 16) == "/data/hplt/partialindex(5,6,16)_5_2.ab"
     assert scripts._index_dir("/data/hplt/5_2.ab.jsonl", 4, 8, 3, stop_after=100) == "/data/hplt/partialindex(4,8,3)_5_2.ab-first100"
+
+
+def test_corpus_files_include_plain_jsonl(tmp_path, monkeypatch):
+    monkeypatch.setattr(scripts, "WORK_PATH", str(tmp_path))
+    corpus_dir = tmp_path / "sub"
+    corpus_dir.mkdir()
+    for name in ("b.jsonl.zst", "a.jsonl.gz", "test_documents.jsonl", "notes.txt", "test_documents.jsonl.lock"):
+        (corpus_dir / name).write_text("")
+    (corpus_dir / "partialindex(5,8,16)_b").mkdir()
+    assert [os.path.basename(f) for f in scripts._corpus_files("sub")] == ["a.jsonl.gz", "b.jsonl.zst", "test_documents.jsonl"]
+    assert scripts._corpus_file_nr(2, "sub").endswith("test_documents.jsonl")
+    (tmp_path / "empty").mkdir()
+    with pytest.raises(ValueError, match="No .*files"):
+        scripts._corpus_files("empty")
+
+
+def test_index_file_defaults_to_the_current_winnowing_parameters(tmp_path):
+    corpus = write_corpus(tmp_path / "corpus.jsonl", SMALL_DOCS)
+    scripts.index_file(corpus, n_workers=1, nb_heads=K, min_length=None)
+    index_dir = tmp_path / f"partialindex(5,8,{K})_corpus"
+    assert index_dir.is_dir()
+    with ForwardIndex(str(index_dir)) as index:
+        assert (index.get_metadata()["length"], index.get_metadata()["window_size"]) == (5, 8)
+        assert index.min_df == 2 and index.num_documents == len(SMALL_DOCS)
 
 
 @pytest.fixture

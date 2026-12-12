@@ -356,7 +356,7 @@ def test_shard_buffer_growth_and_duplicates(tmp_path, monkeypatch):
 
 
 def test_corpus_without_fingerprints(tmp_path):
-    docs = [("short-0", "too short"), ("short-1", "also far too short"), ("short-2", "x")]
+    docs = [("short-0", "too short"), ("short-1", "far too short"), ("short-2", "x")]  # fewer than LENGTH tokens: no k-gram
     corpus = write_corpus(tmp_path / "short.jsonl", docs)
     for compact in (False, True):
         index = build_index(corpus, str(tmp_path / f"index{compact}"), LENGTH, WINDOW, n_workers=1, nb_heads=2, compact_index=compact)
