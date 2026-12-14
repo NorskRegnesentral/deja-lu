@@ -1,12 +1,15 @@
 """Extracting text-reuse edges between the documents of a final forward index.
 
 The goal is a *provenance graph* of the corpus: which documents share which passage.
-This module produces its **edges**: for every document ``d``, one record per region
-of ``d`` shared with an earlier document ``e``, with the passage's span in both
-documents (:data:`EDGE_DTYPE`; character offsets, the end being bracketed by a
-strict and a loose bound, see ``comparators.CHAIN_DTYPE``).  A passage shared by several documents yields a
-star of edges around its member of smallest id, not a clique.  Grouping edges into
-clusters is a later step.
+This module produces its **edges**: for every document, one record per region it
+shares with an earlier document (:data:`EDGE_DTYPE`): ``doc1`` is the earlier
+document (smaller id), the *representative* of the passage, ``doc2`` the later one
+that shares it, with the passage's span in both (character offsets, from the first
+matched k-gram to the start of the last one, see ``comparators.CHAIN_DTYPE``) and
+the chain's ``score``.  A passage shared by several documents yields a star of edges
+around its member of smallest id, not a clique; :class:`ClusteringResults` reads a
+run back, with the index it was made from, and groups the edges into clusters, and
+can settle the exact bounds of the passages against the texts of the corpus.
 
 Algorithm, per document ``d``
 -----------------------------
@@ -71,7 +74,8 @@ Each job appends its edges to a single raw record file, ``edges-{job}.bin``, and
 logs each completed range in ``done-{job}.jsonl`` once its records are on disk.
 A run can be resumed after an interruption: ranges listed in any manifest are
 skipped, and :func:`read_edges` only reads the records of listed ranges.
-``params.json`` records the parameters of the run.
+``params.json`` records the index directory and the parameters of the run
+(:func:`read_run`); :class:`ClusteringResults` is the reader of a run.
 """
 
 from __future__ import annotations
@@ -84,30 +88,35 @@ from dataclasses import dataclass
 from typing import Dict, Iterator, List, Optional, Sequence, Set, Tuple
 
 import numpy as np
+import orjson
 from numba import njit
 
-from . import index_builder
+from . import index_builder, utils
 from .comparators import DEFAULT_EDIT_RATE, DEFAULT_OFFSET_THRESHOLD, DEFAULT_POSITION_THRESHOLD, FingerprintChainComparator
 from .indexes import DOC_ID_DTYPE, ForwardIndex
 
 EDGE_DTYPE = np.dtype(
     [
-        ("doc", DOC_ID_DTYPE),
-        ("other", DOC_ID_DTYPE),  # other < doc
-        # Character span of the passage in each document: it starts at ``start``
-        # and ends between ``strict_end`` (the passage certainly reaches it) and
-        # ``loose_end`` (it does not reach it); see comparators.CHAIN_DTYPE.
-        ("doc_start", np.uint32),
-        ("doc_strict_end", np.uint32),
-        ("doc_loose_end", np.uint32),
-        ("other_start", np.uint32),
-        ("other_strict_end", np.uint32),
-        ("other_loose_end", np.uint32),
-        ("weight", np.float32),  # chain weight (see FingerprintChainComparator)
+        ("doc1", DOC_ID_DTYPE),  # the earlier document (doc1 < doc2): the representative of the passage
+        ("doc2", DOC_ID_DTYPE),  # the later document, which shares the passage
+        # Character span of the passage in each document, from the first matched
+        # k-gram to the start of the last one plus one (the passage certainly reaches
+        # it; see comparators.CHAIN_DTYPE).  ClusteringResults settles the exact span.
+        ("doc1_start", np.uint32),
+        ("doc1_end", np.uint32),
+        ("doc2_start", np.uint32),
+        ("doc2_end", np.uint32),
+        ("score", np.float32),  # chain score (see FingerprintChainComparator)
     ]
 )
+EDGE_FIELDS = EDGE_DTYPE.names
+# The exact spans of an edge's passage, settled against the texts (utils.exact_bounds).
+EXACT_DTYPE = np.dtype([(f"{side}_exact_{bound}", np.uint32) for side in ("doc1", "doc2") for bound in ("start", "end")])
+EXACT_FIELDS = EXACT_DTYPE.names
+TEXT_FIELDS = ("doc1_text", "doc2_text", "doc1_passage", "doc2_passage")
 
 PARAMS_FILE = "params.json"
+EDGE_FORMAT = 2  # layout of the edge records; bumped when EDGE_DTYPE changes
 EDGES_PATTERN = "edges-{job:04d}.bin"
 DONE_PATTERN = "done-{job:04d}.jsonl"
 
@@ -123,7 +132,7 @@ class ClusteringParams:
         for a passage of ``min_fragment_length`` characters (defaults 1000, 0.5).
         ``min_fragment_length`` is also the span within which votes add up.
     edit_rate : float
-        Tolerated word-edit rate of the probability model (default 0.05; see
+        Tolerated word-edit rate of the probability model (default 0.2; see
         :class:`comparators.FingerprintChainComparator`).  With
         ``min_fragment_length`` and ``min_probability`` it sets the chain weight
         threshold.
@@ -371,7 +380,7 @@ def cluster_range(
     params: ClusteringParams,
 ) -> np.ndarray:
     """Edges of the documents with ids in ``[lo, hi)``, as an ``EDGE_DTYPE`` array
-    ordered by ``doc``.  ``index`` must have dropped its singletons (``min_df >= 2``)."""
+    ordered by ``doc2`` (the processed document).  ``index`` must have dropped its singletons (``min_df >= 2``)."""
     return cluster_docs(index, comparator, np.arange(lo, hi), params)
 
 
@@ -382,7 +391,7 @@ def cluster_docs(
     params: ClusteringParams,
 ) -> np.ndarray:
     """Edges of the documents ``doc_ids`` (internal ids, any order, in batches of
-    ``params.batch_size``), as an ``EDGE_DTYPE`` array ordered by ``doc``.
+    ``params.batch_size``), as an ``EDGE_DTYPE`` array ordered by ``doc2`` (the processed document).
     ``index`` must have dropped its singletons (``min_df >= 2``)."""
     extractor, weighting, head_length = _check_run(index, params)
     threshold = comparator.min_score(params.min_fragment_length, params.min_probability)
@@ -510,29 +519,32 @@ def _cluster_batch(index, comparator, extractor, weighting, docs, params, head_l
                 continue
             s0, s1 = seed_bounds[i], seed_bounds[i + 1]
             live = live_seed[s0:s1]
-            # The seeds of the passage: from its first matched k-gram up to, but
-            # excluding, the next fingerprint of the document (its loose end).
+            # The seeds of the passage: from its first matched k-gram to its last
+            # (no fingerprint of the document, hence no seed, lies in between the
+            # last matched k-gram and the document's next fingerprint).
             a = np.searchsorted(seeds["position"][s0:s1], chains["start1"])
-            b = np.searchsorted(seeds["position"][s0:s1], chains["loose_end1"])
+            b = np.searchsorted(seeds["position"][s0:s1], chains["end1"])
             live_before = np.concatenate(([0], np.cumsum(live)))
             found.append((i, t, chains[live_before[b] > live_before[a]]))
             for start, end in zip(a.tolist(), b.tolist()):
                 live[start:end] = False
 
     edges = []
-    for i, other, chains in found:
+    for i, target, chains in found:
+        # The processed document (the later id) is doc2, its target (earlier) doc1;
+        # the chains were computed with the processed document as first document.
         rows = np.empty(len(chains), dtype=EDGE_DTYPE)
-        rows["doc"] = docs[i]
-        rows["other"] = other
-        for side, which in (("doc", "1"), ("other", "2")):
-            for bound in ("start", "strict_end", "loose_end"):
+        rows["doc1"] = target
+        rows["doc2"] = docs[i]
+        for side, which in (("doc2", "1"), ("doc1", "2")):
+            for bound in ("start", "end"):
                 rows[f"{side}_{bound}"] = chains[f"{bound}{which}"]
-        rows["weight"] = chains["weight"]
+        rows["score"] = chains["score"]
         edges.append(rows)
     if not edges:
         return np.empty(0, dtype=EDGE_DTYPE)
     out = np.concatenate(edges)
-    return out[np.lexsort((out["other"], out["doc_start"], out["doc"]))]
+    return out[np.lexsort((out["doc1"], out["doc2_start"], out["doc2"]))]
 
 
 # ---------------------------------------------------------------------------
@@ -576,15 +588,17 @@ def run_clustering(
         for name in os.listdir(out_dir):
             os.remove(os.path.join(out_dir, name))
     os.makedirs(out_dir, exist_ok=True)
+    index_dir = os.path.abspath(index_dir)
     params_path = os.path.join(out_dir, PARAMS_FILE)
     if os.path.isfile(params_path):
-        with open(params_path, "r", encoding="utf-8") as f:
-            existing = json.load(f)
-        if existing != params.to_dict():
+        existing_index, existing = read_run(out_dir)
+        if existing != params:
             raise ValueError(f"{out_dir} holds a run with different parameters; pass delete_existing=True to replace it")
+        if os.path.realpath(existing_index) != os.path.realpath(index_dir):
+            raise ValueError(f"{out_dir} holds a run over another index ({existing_index}); pass delete_existing=True to replace it")
     else:
         with open(params_path, "w", encoding="utf-8") as f:
-            json.dump(params.to_dict(), f, indent=1)
+            json.dump({"index_dir": index_dir, "params": params.to_dict(), "edge_format": EDGE_FORMAT}, f, indent=1)
 
     with ForwardIndex(index_dir) as index:
         n_docs = index.num_documents
@@ -652,9 +666,27 @@ def completed_ranges(out_dir: str) -> Set[int]:
     return {line["range"] for _, lines in _manifests(out_dir) for line in lines}
 
 
+def read_run(out_dir: str) -> Tuple[str, ClusteringParams]:
+    """``(index directory, parameters)`` of a run, from its ``params.json``."""
+    path = os.path.join(out_dir, PARAMS_FILE)
+    with open(path, "r", encoding="utf-8") as f:
+        recorded = json.load(f)
+    if not isinstance(recorded, dict) or "params" not in recorded or "index_dir" not in recorded:
+        raise ValueError(
+            f"{path} has the layout of an older run (parameters only, no index directory): "
+            "rerun the clustering to read it with ClusteringResults"
+        )
+    if recorded.get("edge_format") != EDGE_FORMAT:
+        raise ValueError(
+            f"{path} belongs to an older run whose edge records have another layout "
+            f"(format {recorded.get('edge_format', 1)}, expected {EDGE_FORMAT}): rerun the clustering"
+        )
+    return recorded["index_dir"], ClusteringParams.from_dict(recorded["params"])
+
+
 def read_params(out_dir: str) -> ClusteringParams:
-    with open(os.path.join(out_dir, PARAMS_FILE), "r", encoding="utf-8") as f:
-        return ClusteringParams.from_dict(json.load(f))
+    """The parameters of a run."""
+    return read_run(out_dir)[1]
 
 
 def iter_edges(out_dir: str) -> Iterator[Tuple[int, np.ndarray]]:
@@ -675,21 +707,308 @@ def read_edges(out_dir: str) -> np.ndarray:
     return np.concatenate(chunks) if chunks else np.empty(0, dtype=EDGE_DTYPE)
 
 
-def edges_with_names(index: ForwardIndex, edges: np.ndarray) -> List[dict]:
-    """Edges as dictionaries with external document names, for inspection: the
-    spans are ``(start, strict_end)`` and the loose ends come separately."""
-    return [
-        {
-            "doc": index.doc_name(int(e["doc"])),
-            "other": index.doc_name(int(e["other"])),
-            "doc_span": (int(e["doc_start"]), int(e["doc_strict_end"])),
-            "doc_loose_end": int(e["doc_loose_end"]),
-            "other_span": (int(e["other_start"]), int(e["other_strict_end"])),
-            "other_loose_end": int(e["other_loose_end"]),
-            "weight": float(e["weight"]),
-        }
-        for e in edges
-    ]
+class ClusteringResults:
+    """A clustering run read back with the index it was made from.
+
+    ::
+
+        with ClusteringResults.read_from_dir("my_edges") as results:
+            print(results.describe())
+            edges = results.get_edges("some-document")      # DataFrame: its edges, as doc1 or doc2
+            clusters = results.get_clusters("some-document")  # the passages it shares, with every member
+            for batch in results.iter_all_edges():          # every edge, 100 000 at a time
+                ...
+            results.write_clusters("clusters.jsonl")          # input of the feature extractor
+            # With the exact spans of the passages and the texts, read from the corpus:
+            edges = results.get_edges("some-document", include_exact_bounds=True, include_texts=True)
+
+    Edges are the :data:`EDGE_DTYPE` records (``doc1`` the earlier document, the
+    representative of the passage, ``doc2`` the later one); the DataFrames carry the
+    same columns with document *names* instead of ids.  All the edges of the run are
+    loaded in memory on first use (28 bytes each), together with two sort orders
+    for the per-document lookups.
+
+    A **cluster** is a passage of a representative and the documents sharing it:
+    the edges of one ``doc1`` whose ``doc1`` spans overlap (transitively).  It is a
+    dictionary ``{"id", "representative", "start", "end", "docs": [...]}`` where
+    ``start``/``end`` span the representative's side and ``docs`` lists the
+    representative first, then every member with the span of the passage in it
+    (``start``, ``end``) and the ``score`` of its edge (the representative gets the
+    largest).  This is the input format of ``deja_lu.feature_extractor``
+    (:meth:`write_clusters`).  Cluster ids are ``c<doc1 id>_<start>`` and stable
+    across the methods.
+
+    **Exact bounds and texts.**  The recorded spans run from the first matched
+    k-gram to the start of the last one (see :data:`EDGE_DTYPE`).  The methods
+    returning edges or clusters take two options, which read the documents
+    involved back from the corpus (:meth:`indexes.ForwardIndex.retrieve_docs`, one
+    grouped read per call or batch; the index must have recorded the document
+    locations): ``include_exact_bounds`` extends each span to the exact passage
+    (``utils.exact_bounds``: token by token in lock-step in the two texts, up to
+    the first difference), adding the ``doc1_exact_start``, ``doc1_exact_end``,
+    ``doc2_exact_start``, ``doc2_exact_end`` columns (``exact_start``,
+    ``exact_end`` in cluster docs); ``include_texts`` adds the texts and the
+    passages themselves (``doc1_text``, ``doc2_text``, ``doc1_passage``,
+    ``doc2_passage``; ``text``, ``passage`` in cluster docs), the passage being
+    cut at the exact bounds when these were asked for, at the recorded ones
+    otherwise.
+    """
+
+    def __init__(self, out_dir: str, index: ForwardIndex, params: ClusteringParams, owns_index: bool = True):
+        self.out_dir = out_dir
+        self.index = index
+        self.params = params
+        self._owns_index = owns_index
+        self._edges: Optional[np.ndarray] = None
+        self._orders: Dict[str, np.ndarray] = {}
+
+    @classmethod
+    def read_from_dir(cls, out_dir: str, index_dir: Optional[str] = None) -> "ClusteringResults":
+        """Open the run of ``out_dir`` and the index recorded in its ``params.json``
+        (``index_dir`` overrides it, e.g. for an index that has moved)."""
+        recorded, params = read_run(out_dir)
+        index_dir = index_dir or recorded
+        if not os.path.isdir(index_dir):
+            raise ValueError(f"The index of {out_dir} is not at {index_dir}: pass index_dir=<its directory>")
+        return cls(out_dir, ForwardIndex(index_dir), params)
+
+    @property
+    def index_dir(self) -> str:
+        return self.index.index_dir
+
+    def close(self) -> None:
+        if self._owns_index:
+            self.index.close()
+
+    def __enter__(self) -> "ClusteringResults":
+        return self
+
+    def __exit__(self, *exc) -> None:
+        self.close()
+
+    # ------------------------------------------------------------------- edges
+
+    @property
+    def edges(self) -> np.ndarray:
+        """All the edges, as one :data:`EDGE_DTYPE` array (internal ids)."""
+        if self._edges is None:
+            self._edges = read_edges(self.out_dir)
+        return self._edges
+
+    def _order(self, field: str) -> np.ndarray:
+        """Indices of the edges sorted by ``field`` (built once)."""
+        if field not in self._orders:
+            self._orders[field] = np.argsort(self.edges[field], kind="stable")
+        return self._orders[field]
+
+    def _rows_of(self, doc_id: int) -> np.ndarray:
+        """Indices of the edges in which ``doc_id`` is doc1 or doc2."""
+        rows = []
+        for field in ("doc1", "doc2"):
+            order = self._order(field)
+            values = self.edges[field][order]
+            lo, hi = np.searchsorted(values, doc_id, side="left"), np.searchsorted(values, doc_id, side="right")
+            rows.append(order[lo:hi])
+        return np.unique(np.concatenate(rows))
+
+    def to_frame(self, edges: np.ndarray, exact: Optional[np.ndarray] = None, texts: Optional[Dict[int, str]] = None):
+        """A DataFrame of :data:`EDGE_DTYPE` records, with document names; with the
+        matching :data:`EXACT_DTYPE` records and/or the texts of the documents (by
+        id), the exact-bound and text columns too (see the class docstring)."""
+        import pandas as pd
+
+        edges = np.asarray(edges)
+        columns = {"doc1": self.index.doc_names(edges["doc1"]), "doc2": self.index.doc_names(edges["doc2"])}
+        for field in EDGE_FIELDS[2:]:
+            columns[field] = edges[field].astype(np.float64 if field == "score" else np.int64)
+        if exact is not None:
+            for field in EXACT_FIELDS:
+                columns[field] = exact[field].astype(np.int64)
+        if texts is not None:
+            for side in ("doc1", "doc2"):
+                columns[f"{side}_text"] = [texts[d] for d in edges[side].tolist()]
+            for side in ("doc1", "doc2"):
+                spans = _spans(edges, exact, side)
+                columns[f"{side}_passage"] = [texts[d][s:e] for d, (s, e) in zip(edges[side].tolist(), spans)]
+        return pd.DataFrame(columns)
+
+    def get_edges(self, doc_name: str, include_exact_bounds: bool = False, include_texts: bool = False):
+        """The edges of a document (as doc1 or doc2), as a DataFrame ordered by
+        ``(doc1, doc1_start, doc2)`` (options: see the class docstring)."""
+        rows = self._rows_of(self.index.doc_id(doc_name))
+        edges = self.edges[rows]
+        edges = edges[np.lexsort((edges["doc2"], edges["doc1_start"], edges["doc1"]))]
+        return self.to_frame(edges, *self._extras(edges, include_exact_bounds, include_texts))
+
+    def iter_all_edges(
+        self, batch_size: int = 100_000, include_exact_bounds: bool = False, include_texts: bool = False
+    ) -> Iterator["pd.DataFrame"]:  # noqa: F821
+        """Every edge, as DataFrames of at most ``batch_size`` rows, in file order
+        (options: see the class docstring; the texts are read per batch)."""
+        edges = self.edges
+        for start in range(0, len(edges), batch_size):
+            batch = edges[start : start + batch_size]
+            yield self.to_frame(batch, *self._extras(batch, include_exact_bounds, include_texts))
+
+    def get_all_edges(self, include_exact_bounds: bool = False, include_texts: bool = False):
+        """Every edge as one DataFrame (two strings per edge: for a run of many
+        millions of edges, prefer :meth:`iter_all_edges` or :attr:`edges`)."""
+        import pandas as pd
+
+        batches = list(self.iter_all_edges(include_exact_bounds=include_exact_bounds, include_texts=include_texts))
+        if batches:
+            return pd.concat(batches, ignore_index=True)
+        return self.to_frame(self.edges, *self._extras(self.edges, include_exact_bounds, include_texts))
+
+    # ------------------------------------------------------ exact bounds, texts
+
+    def _extras(
+        self, edges: np.ndarray, include_exact_bounds: bool, include_texts: bool
+    ) -> Tuple[Optional[np.ndarray], Optional[Dict[int, str]]]:
+        """``(exact spans, texts)`` of ``edges`` for the two options: an
+        :data:`EXACT_DTYPE` array aligned with ``edges`` or None, a ``{doc id:
+        text}`` dictionary or None.  One grouped read of the corpus."""
+        if not (include_exact_bounds or include_texts):
+            return None, None
+        texts = self._texts(np.concatenate([edges["doc1"], edges["doc2"]]))
+        exact = self._settle(edges, texts) if include_exact_bounds else None
+        return exact, texts if include_texts else None
+
+    def _texts(self, doc_ids: np.ndarray) -> Dict[int, str]:
+        """The texts of documents, read back from the corpus in one grouped read."""
+        ids = np.unique(np.asarray(doc_ids, dtype=np.int64)).tolist()
+        return {d: doc["text"] for d, doc in zip(ids, self.index.retrieve_docs_by_id(ids))}
+
+    @staticmethod
+    def _settle(edges: np.ndarray, texts: Dict[int, str]) -> np.ndarray:
+        """The exact spans of ``edges`` (:data:`EXACT_DTYPE`), from the texts of
+        their documents (``utils.exact_bounds``)."""
+        exact = np.empty(len(edges), dtype=EXACT_DTYPE)
+        for k, e in enumerate(edges):
+            exact[k] = utils.exact_bounds(
+                texts[int(e["doc1"])], texts[int(e["doc2"])],
+                int(e["doc1_start"]), int(e["doc1_end"]), int(e["doc2_start"]), int(e["doc2_end"]),
+            )
+        return exact
+
+    # ---------------------------------------------------------------- clusters
+
+    def _clusters_of_doc1(
+        self, rows: np.ndarray, include_exact_bounds: bool = False, include_texts: bool = False
+    ) -> Iterator[dict]:
+        """The clusters of one representative, from the indices of its edges as doc1:
+        one per connected group of overlapping ``doc1`` spans."""
+        edges = self.edges[rows]
+        edges = edges[np.lexsort((edges["doc2"], edges["doc1_start"]))]
+        exact, texts = self._extras(edges, include_exact_bounds, include_texts)
+        group: List[int] = []
+        end = -1
+        for k in range(len(edges)):
+            if group and int(edges["doc1_start"][k]) >= end:
+                yield self._cluster(edges, group, exact, texts)
+                group = []
+            group.append(k)
+            end = max(end, int(edges["doc1_end"][k]))
+        if group:
+            yield self._cluster(edges, group, exact, texts)
+
+    def _cluster(
+        self, edges: np.ndarray, group: List[int], exact: Optional[np.ndarray], texts: Optional[Dict[int, str]]
+    ) -> dict:
+        members = edges[group]
+        doc1 = int(members["doc1"][0])
+        start, end = int(members["doc1_start"].min()), int(members["doc1_end"].max())
+        doc_ids = [doc1] + members["doc2"].tolist()
+        names = self.index.doc_names(doc_ids)
+        docs = [{"id": names[0], "start": start, "end": end, "score": float(members["score"].max())}]
+        docs += [
+            {"id": name, "start": int(e["doc2_start"]), "end": int(e["doc2_end"]), "score": float(e["score"])}
+            for name, e in zip(names[1:], members)
+        ]
+        if exact is not None:
+            spans = [(int(exact["doc1_exact_start"][group].min()), int(exact["doc1_exact_end"][group].max()))]
+            spans += _spans(members, exact[group], "doc2")
+            for d, (s, e) in zip(docs, spans):
+                d["exact_start"], d["exact_end"] = s, e
+        if texts is not None:
+            for d, doc_id in zip(docs, doc_ids):
+                d["text"] = texts[doc_id]
+                s, e = (d["exact_start"], d["exact_end"]) if exact is not None else (d["start"], d["end"])
+                d["passage"] = d["text"][s:e]
+        return {"id": f"c{doc1}_{start}", "representative": names[0], "start": start, "end": end, "docs": docs}
+
+    def iter_clusters(self, include_exact_bounds: bool = False, include_texts: bool = False) -> Iterator[dict]:
+        """Every cluster of the run, by representative then position (options: see
+        the class docstring; the texts are read per representative)."""
+        order = self._order("doc1")
+        doc1 = self.edges["doc1"][order]
+        bounds = np.flatnonzero(np.diff(doc1)) + 1
+        for rows in np.split(order, bounds) if len(order) else []:
+            yield from self._clusters_of_doc1(rows, include_exact_bounds, include_texts)
+
+    def get_clusters(
+        self, doc_name: Optional[str] = None, include_exact_bounds: bool = False, include_texts: bool = False
+    ) -> List[dict]:
+        """The clusters of the run or, with ``doc_name``, those a document belongs
+        to (as representative or member); options: see the class docstring."""
+        if doc_name is None:
+            return list(self.iter_clusters(include_exact_bounds, include_texts))
+        doc_id = self.index.doc_id(doc_name)
+        rows = self._rows_of(doc_id)
+        representatives = np.unique(self.edges["doc1"][rows])
+        clusters = []
+        for doc1 in representatives.tolist():
+            order = self._order("doc1")
+            values = self.edges["doc1"][order]
+            lo, hi = np.searchsorted(values, doc1, side="left"), np.searchsorted(values, doc1, side="right")
+            for cluster in self._clusters_of_doc1(order[lo:hi], include_exact_bounds, include_texts):
+                if doc1 == doc_id or any(d["id"] == doc_name for d in cluster["docs"][1:]):
+                    clusters.append(cluster)
+        return clusters
+
+    def write_clusters(self, path: str, include_exact_bounds: bool = False, include_texts: bool = False) -> int:
+        """Write every cluster as a JSON line (the input of the feature extractor);
+        returns their number.  Options: see the class docstring."""
+        count = 0
+        with open(path, "wb") as f:
+            for cluster in self.iter_clusters(include_exact_bounds, include_texts):
+                f.write(orjson.dumps(cluster) + b"\n")
+                count += 1
+        return count
+
+    # -------------------------------------------------------------- statistics
+
+    def describe(self) -> str:
+        """A readable summary of the run."""
+        edges = self.edges
+        n_docs = self.index.num_documents
+        lines = [f"Clustering of {self.index_dir} ({n_docs:,} documents) in {self.out_dir}"]
+        if not len(edges):
+            return lines[0] + ": no edges."
+        involved, degree = np.unique(np.concatenate([edges["doc1"], edges["doc2"]]), return_counts=True)
+        representatives, members = np.unique(edges["doc1"], return_counts=True)
+        span = edges["doc1_end"].astype(np.int64) - edges["doc1_start"].astype(np.int64)
+        q = [0, 5, 25, 50, 75, 95, 100]
+        lines += [
+            f"{len(edges):,} edges among {len(involved):,} documents ({len(involved) / n_docs:.2%} of the index); "
+            f"{len(representatives):,} representatives",
+            f"edges per involved document: median {np.median(degree):.0f}, max {degree.max():,}; "
+            f"{np.count_nonzero(members >= 10):,} representatives with >= 10 edges, {np.count_nonzero(members >= 100):,} with >= 100",
+            "score quantiles (" + "/".join(map(str, q)) + "%): " + ", ".join(f"{v:.0f}" for v in np.percentile(edges["score"], q)),
+            "passage length in doc1 (recorded span, chars), same quantiles: " + ", ".join(f"{v:.0f}" for v in np.percentile(span, q)),
+        ]
+        top = np.argsort(members)[::-1][:5]
+        names = self.index.doc_names(representatives[top])
+        lines.append("largest stars: " + ", ".join(f"{name} ({members[i]:,} edges)" for name, i in zip(names, top)))
+        return "\n".join(lines)
+
+
+def _spans(edges: np.ndarray, exact: Optional[np.ndarray], side: str) -> List[Tuple[int, int]]:
+    """``(start, end)`` of the passage of each edge on ``side`` (``"doc1"`` or
+    ``"doc2"``): the exact spans when ``exact`` is given, the recorded ones otherwise."""
+    if exact is not None:
+        return list(zip(exact[f"{side}_exact_start"].tolist(), exact[f"{side}_exact_end"].tolist()))
+    return list(zip(edges[f"{side}_start"].tolist(), edges[f"{side}_end"].tolist()))
 
 
 # ---------------------------------------------------------------------------

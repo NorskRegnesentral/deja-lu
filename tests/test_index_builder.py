@@ -8,9 +8,9 @@ import numpy as np
 import pytest
 import zstandard
 
-from deja_lu import index_builder, winnower
+from deja_lu import index_builder, seekable, utils, winnower
 from deja_lu.index_builder import Indexer, ShardBuffer, build_index, finalise_index, merge_indexes
-from deja_lu.indexes import MAX_DOC_NAME_BYTES, MAX_POSITION, ForwardIndex
+from deja_lu.indexes import MAX_DOC_NAME_BYTES, MAX_POSITION, NO_FILE, ForwardIndex
 
 SENTENCES = [
     "the quick brown fox jumps over the lazy dog near the river bank",
@@ -87,7 +87,8 @@ def names_by_id(index):
 
 def check(index, docs):
     """The forward index against the Winnower: every entry of a partial index, the
-    entries of shared fingerprints of a final one."""
+    entries of shared fingerprints of a final one.  Every document's location reads
+    its line back from the corpus."""
     forward = expected_forward(docs)
     if index.min_df >= 2:
         shared = shared_hashes(docs)
@@ -95,6 +96,22 @@ def check(index, docs):
     assert dump(index) == forward
     for d in range(index.num_documents):
         assert index.doc_id(index.doc_name(d)) == d
+    check_locations(index, docs)
+
+
+def check_locations(index, docs):
+    """Every document's recorded location holds its JSON line, and retrieving the
+    documents gives them back."""
+    texts = dict(docs)
+    for d in range(index.num_documents):
+        name = index.doc_name(d)
+        path, offset, length = index.doc_location(d)
+        assert path in index.corpus_files
+        line = utils.read_lines_at(path, [(offset, length)])[0]
+        assert json.loads(line) == {"id": name, "text": texts[name]}
+        assert not line.endswith(b"\n")
+    names = names_by_id(index)[::-1]
+    assert index.retrieve_docs(names) == [{"id": n, "text": texts[n]} for n in names]
 
 
 def check_df_and_heads(index, docs, k, truncated=True):
@@ -185,6 +202,7 @@ def test_shards_and_merge(corpus, tmp_path):
 
     index = merge_indexes(str(tmp_path / "shards"), str(tmp_path / "merged"), n_workers=2, max_memory_gb=tiny, compact_index=False)
     assert index.min_df == 1
+    assert index.corpus_files == [corpus]  # the shards' common file, listed once
     check(index, DOCS)
     check_df_and_heads(index, DOCS, 2)
     assert not os.path.exists(tmp_path / "merged" / "_parts")
@@ -220,6 +238,7 @@ def test_merge_of_two_halves_equals_whole(tmp_path):
 
     merged = merge_indexes(parts, str(tmp_path / "merged"), n_workers=1)
     assert merged.min_df == 2
+    assert merged.corpus_files == [str(tmp_path / "part0.jsonl"), str(tmp_path / "part1.jsonl")]
     check(merged, DOCS)
     check_df_and_heads(merged, DOCS, 2)
     merged.close()
@@ -231,6 +250,9 @@ def test_merge_of_two_halves_equals_whole(tmp_path):
     partial.close()
     again = merge_indexes([str(tmp_path / "partial"), parts[0]], str(tmp_path / "again"), n_workers=1)
     assert again.num_documents == len(DOCS) + half
+    assert again.corpus_files == [str(tmp_path / "part0.jsonl"), str(tmp_path / "part1.jsonl")]
+    # The repeated documents are listed twice, each with its (same) location.
+    assert again.retrieve_docs([DOCS[0][0]]) == [{"id": DOCS[0][0], "text": DOCS[0][1]}]
     again.close()
     with pytest.raises(ValueError, match="cannot be merged"):
         merge_indexes([str(tmp_path / "merged"), parts[0]], str(tmp_path / "bad"), n_workers=1)
@@ -316,8 +338,16 @@ def test_compressed_corpus_files(tmp_path):
         w.write(lines.encode("utf-8"))
 
     for suffix in ("gz", "zst"):
-        index = build_index(str(tmp_path / f"corpus.jsonl.{suffix}"), str(tmp_path / suffix), LENGTH, WINDOW, n_workers=1)
+        corpus = str(tmp_path / f"corpus.jsonl.{suffix}")
+        # A plain compressed stream is refused: its documents could not be read back.
+        with pytest.raises(ValueError, match="python -m deja_lu.seekable"):
+            build_index(corpus, str(tmp_path / suffix), LENGTH, WINDOW, n_workers=1)
+        assert seekable.make_seekable(corpus, block_size=100, n_workers=1)  # several blocks, lines across them
+        index = build_index(corpus, str(tmp_path / suffix), LENGTH, WINDOW, n_workers=1)
         check(index, DOCS)
+        with seekable.SeekableReader(corpus) as reader:
+            assert reader.n_blocks > 2
+        assert index.retrieve_doc(DOCS[-1][0]) == {"id": DOCS[-1][0], "text": DOCS[-1][1]}
         index.close()
 
 
@@ -352,7 +382,28 @@ def test_shard_buffer_growth_and_duplicates(tmp_path, monkeypatch):
     a, d = index.doc_id("a"), index.doc_id("d")
     assert index.heads(0).tolist() == [a]
     assert index.heads(1).tolist() == [min(a, d)]
+    # Without a corpus file, no location is recorded.
+    assert index.corpus_files == [] and index.doc_location(a) is None
     index.close()
+    with pytest.raises(ValueError, match="corpus_file"):
+        buffer.add_fingerprints("e", np.array([1], dtype=np.uint64), np.array([0], dtype=np.int32), location=(0, 10))
+
+
+def test_shard_buffer_locations(tmp_path, monkeypatch):
+    # A tiny document chunk makes the location array grow; a document may also
+    # come without a location, which is then unknown.
+    monkeypatch.setattr(ShardBuffer, "_DOC_CHUNK", 2)
+    buffer = ShardBuffer(winnower.Winnower(LENGTH, WINDOW).to_metadata(), k=1, corpus_file="corpus.jsonl.zst")
+    fps, positions = np.array([11], dtype=np.uint64), np.array([0], dtype=np.int32)
+    for k, name in enumerate(["a", "b", "c", "d", "e"]):
+        assert buffer.add_fingerprints(name, fps, positions, location=None if name == "c" else (100 * k, 10 + k))
+    buffer.save(str(tmp_path / "shard"))
+    with ForwardIndex(str(tmp_path / "shard")) as index:
+        assert index.corpus_files == ["corpus.jsonl.zst"]
+        for k, name in enumerate(["a", "b", "c", "d", "e"]):
+            d = index.doc_id(name)
+            assert index.doc_location(d) == (None if name == "c" else ("corpus.jsonl.zst", 100 * k, 10 + k))
+        assert index.doc_locations([index.doc_id("c")])["file"].tolist() == [NO_FILE]
 
 
 def test_corpus_without_fingerprints(tmp_path):

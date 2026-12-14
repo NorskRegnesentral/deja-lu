@@ -372,3 +372,18 @@ def test_big_batch_reads_equal_single_reads(big):
     assert [h.tolist() for h in big.heads_batch(ids)] == [big.heads(f).tolist() for f in ids]
     docs = list(range(0, N_BIG, 7))
     assert [a.tolist() for a in big.forward_batch(docs)] == [big.forward(d).tolist() for d in docs]
+
+
+def exact_token_span(tokens_a, tokens_b, offset_a, offset_b, n):
+    """Character span, in two token lists, of the ``n`` tokens copied from
+    ``offset_a`` to ``offset_b``, extended while the neighbouring tokens agree (the
+    exact passage ``utils.exact_bounds`` must find): ``(start_a, end_a, start_b,
+    end_b)``, the ends exclusive."""
+    lo_a, lo_b = offset_a, offset_b
+    while lo_a > 0 and lo_b > 0 and tokens_a[lo_a - 1] == tokens_b[lo_b - 1]:
+        lo_a, lo_b = lo_a - 1, lo_b - 1
+    hi_a, hi_b = offset_a + n, offset_b + n
+    while hi_a < len(tokens_a) and hi_b < len(tokens_b) and tokens_a[hi_a] == tokens_b[hi_b]:
+        hi_a, hi_b = hi_a + 1, hi_b + 1
+    c_ = CHARS_PER_TOKEN
+    return lo_a * c_, hi_a * c_ - 1, lo_b * c_, hi_b * c_ - 1

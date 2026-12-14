@@ -13,8 +13,9 @@ Two comparators share the same interface and the same probability model:
   fingerprints the two documents share, optionally weighted by rarity.
 - :class:`FingerprintChainComparator` scores by the weight of the *largest spatial
   cluster* of shared fingerprints, clustered in the 2-D ``(position_in_doc1,
-  position_offset)`` space with the rectangle method (axis-aligned thresholds), so
-  that scattered coincidental matches do not add up to a passage.
+  position_offset)`` space with the rectangle method (a gap threshold, measured in
+  whichever document has the smaller gap, and an offset threshold), so that
+  scattered coincidental matches do not add up to a passage.
 
 Positions are character offsets (see ``indexes.py``): the thresholds of the chain
 comparator and the spans it reports are in characters.
@@ -40,6 +41,7 @@ import numpy as np
 from numba import njit
 from scipy.special import ndtr, ndtri
 
+from . import utils
 from .indexes import ForwardIndex
 
 # Average number of characters per word (including trailing space) for typical
@@ -49,39 +51,41 @@ from .indexes import ForwardIndex
 _AVG_CHARS_PER_WORD: float = 5.5
 
 # Default clustering thresholds of FingerprintChainComparator, in characters: a
-# gap of about 20 words between consecutive matches is bridged, and a local
-# insertion or deletion of about 12 words keeps the alignment.
+# gap of about 20 words between consecutive matches (measured in the document
+# without an insertion, see cluster_rectangle) is bridged, and a local insertion
+# or deletion of about 12 words, in either document, keeps the alignment.
 DEFAULT_POSITION_THRESHOLD = 110
 DEFAULT_OFFSET_THRESHOLD = 65
 
 # A document ready for comparison: its fingerprint ids and their positions, both
-# ordered by fingerprint id, plus its positions in increasing order.
-Prepared = Tuple[np.ndarray, np.ndarray, np.ndarray]
+# ordered by fingerprint id.
+Prepared = Tuple[np.ndarray, np.ndarray]
 
 # One passage found by FingerprintChainComparator.chains: its score, its number of
 # distinct fingerprints and its span in each document, in characters.  A span runs
-# from the first character of the first matched k-gram (``start``) to an end that
-# the index, which stores where k-grams start but not where they end, can only
-# bracket: ``strict_end`` (the start of the last matched k-gram, plus one: the
-# passage certainly reaches it) and ``loose_end`` (the start of the document's next
-# fingerprint, which the passage does not include; see ``chain_ends``).
+# from the first character of the first matched k-gram (``start``) to the start of
+# the last matched k-gram, plus one (``end``, exclusive): the passage certainly
+# reaches it, but the index, which stores where k-grams start but not where they
+# end, cannot tell how far beyond.  The exact span is settled against the two
+# texts by :func:`settle_chains` (``utils.exact_bounds``).
 CHAIN_DTYPE = np.dtype(
     [
-        ("weight", np.float32),
+        ("score", np.float32),
         ("n_fingerprints", np.uint32),
         ("start1", np.uint32),
-        ("strict_end1", np.uint32),
-        ("loose_end1", np.uint32),
+        ("end1", np.uint32),
         ("start2", np.uint32),
-        ("strict_end2", np.uint32),
-        ("loose_end2", np.uint32),
+        ("end2", np.uint32),
     ]
 )
 
 # Tolerated word-edit rate of the probability model (see
 # _BaseComparator._to_probability): the fraction of the words of a reused passage
-# that may have been edited for the passage to still count as reuse.
-DEFAULT_EDIT_RATE = 0.05
+# that may have been edited for the passage to still count as reuse.  Every edited
+# word, however small the edit (a hyphen, a quote), changes k k-grams, so passages
+# that look lightly edited at the character level lose fingerprints fast: 0.2 keeps
+# the threshold well above coincidental matches while tolerating such edits.
+DEFAULT_EDIT_RATE = 0.2
 
 # ---------------------------------------------------------------------------
 # Comparators
@@ -106,7 +110,7 @@ class _BaseComparator(ABC):
     edit_rate : float
         Tolerated word-edit rate :math:`\epsilon` of the probability model: the
         fraction of the words of a passage that may have been edited for it to
-        still count as reuse (default: :data:`DEFAULT_EDIT_RATE`, 0.05; see
+        still count as reuse (default: :data:`DEFAULT_EDIT_RATE`, 0.2; see
         :meth:`_to_probability`).
 
     """
@@ -195,13 +199,11 @@ class _BaseComparator(ABC):
 
     @staticmethod
     def prepare(entries: np.ndarray) -> Prepared:
-        """A document's forward entries as the ``(fp, position, sorted_positions)``
-        arrays of a :data:`Prepared` document: ids and positions sorted by
-        fingerprint id, plus the positions in increasing order."""
+        """A document's forward entries as the ``(fp, position)`` arrays of a
+        :data:`Prepared` document: ids and positions sorted by fingerprint id."""
         fp = entries["fp"]
         order = np.argsort(fp, kind="stable")
-        positions = entries["position"].astype(np.int64)
-        return fp[order], positions[order], np.sort(positions)
+        return fp[order], entries["position"].astype(np.int64)[order]
 
 
     @abstractmethod
@@ -244,11 +246,14 @@ class _BaseComparator(ABC):
         .. math::
             N_0 = (1 - \epsilon)^k \left(\frac{L_0}{\bar{c}} - k + 1\right) \frac{2}{w + 1}
 
-        (:math:`N_0 \approx 31` for :math:`L_0 = 1000`, :math:`k = 5`, :math:`w = 8`,
-        :math:`\epsilon = 0.05`; see :meth:`_expected_fingerprints`).  The edit rate
+        (:math:`N_0 \approx 13` for :math:`L_0 = 1000`, :math:`k = 5`, :math:`w = 8`,
+        :math:`\epsilon = 0.2`, and :math:`\approx 31` with :math:`\epsilon = 0.05`;
+        see :meth:`_expected_fingerprints`).  The edit rate
         :math:`\epsilon` (``edit_rate``) is a tolerance, not a measurement: it sets
         how much editing a passage of :math:`L_0` characters may have undergone and
-        still reach :math:`P = 0.5`.
+        still reach :math:`P = 0.5`.  It is a rate of edited *words*: an edit as small
+        as a hyphen or a changed quote still alters one token, hence :math:`k`
+        k-grams, which is why the default is as high as 0.2.
 
         The count varies much less than a Poisson variable with the same mean, because
         winnowing selects fingerprints regularly: every window contains at least one and
@@ -262,7 +267,7 @@ class _BaseComparator(ABC):
                 \frac{n + 0.5 - N_0}{\sqrt{\text{dispersion} \cdot N_0}}\right)
 
         so that :math:`P \approx 0.5` at :math:`n = N_0` and the transition spans about
-        :math:`\pm 2\sqrt{\text{dispersion} \cdot N_0}` (:math:`\pm 8` fingerprints
+        :math:`\pm 2\sqrt{\text{dispersion} \cdot N_0}` (:math:`\pm 5` fingerprints
         in the example above).
 
         **Calibration.**  Passages edited more heavily than :math:`\epsilon` lose
@@ -310,8 +315,9 @@ class FingerprintChainComparator(_BaseComparator):
     coincidental matches scatter.  Points are clustered with the rectangle method
     (:func:`cluster_rectangle`) and the score is the weight of the heaviest cluster
     (:func:`largest_cluster_weight`), each distinct fingerprint counted once per
-    cluster.  As the neighbourhood is defined on the positions of the first
-    document, the score is not exactly symmetric in the two documents.
+    cluster.  The neighbourhood is symmetric in the two documents (a gap is measured
+    in the document that did not receive an insertion, see
+    :func:`cluster_rectangle`), so the score is too.
 
     Parameters
     ----------
@@ -325,13 +331,15 @@ class FingerprintChainComparator(_BaseComparator):
     edit_rate : float
         See :class:`_BaseComparator` (default: :data:`DEFAULT_EDIT_RATE`).
     position_threshold : int
-        Maximum difference in first-document position between neighbours, in
-        characters: the longest gap without a shared fingerprint that a passage
-        survives (default: 110, about 20 words).
+        Maximum gap between neighbouring matches, in characters, measured in the
+        document where it is smaller (the one without an insertion): the longest
+        stretch without a shared fingerprint that a passage survives (default:
+        110, about 20 words -- the gap a single edited word can open with
+        ``k = 5``, ``w = 8``: ``k + 2w - 1`` k-grams).
     offset_threshold : int
         Maximum difference in position offset between neighbours, in characters:
-        the longest insertion or deletion between two consecutive matches that
-        keeps them aligned (default: 65, about 12 words).
+        the longest insertion or deletion between two consecutive matches, in
+        either document, that keeps them aligned (default: 65, about 12 words).
     min_cluster_size : int
         Minimum number of matched position pairs for a cluster to be kept;
         repeated fingerprints can contribute multiple pairs.  Smaller clusters
@@ -360,29 +368,39 @@ class FingerprintChainComparator(_BaseComparator):
 
     def _score(self, doc1: Prepared, doc2: Prepared) -> float:
         summaries = self._summaries(doc1, doc2)
-        return float(summaries["weight"].max()) if len(summaries) else 0.0
+        return float(summaries["score"].max()) if len(summaries) else 0.0
 
     # ------------------------------------------------------------- chains
 
     def chains(self, name1: str, name2: str, min_fragment_length: float = 1000.0,
-               min_probability: float = 0.5) -> np.ndarray:
+               min_probability: float = 0.5, exact_bounds: bool = False) -> np.ndarray:
         """Passages shared by documents ``name1`` and ``name2`` (external names), as
         a ``CHAIN_DTYPE`` array ordered by position in the first document.
 
         A passage is a cluster of shared fingerprints whose weight gives at least
         ``min_probability`` for ``min_fragment_length`` characters (see
-        :meth:`min_score`); its spans are character offsets, from ``start`` to an
-        end bracketed by ``strict_end`` and ``loose_end`` (see :data:`CHAIN_DTYPE`
-        and :func:`chain_ends`).
+        :meth:`min_score`); its spans are character offsets, ``start`` to ``end``
+        (exclusive), from the first matched k-gram to the start of the last one
+        (see :data:`CHAIN_DTYPE`).  With ``exact_bounds``, the two texts are read
+        back from the corpus and the spans extended to the exact passage
+        (:func:`settle_chains`).
         """
-        return self._chains(self.index.doc_id(name1), self.index.doc_id(name2), min_fragment_length, min_probability)
+        chains = self._chains(self.index.doc_id(name1), self.index.doc_id(name2), min_fragment_length, min_probability)
+        if exact_bounds and len(chains):
+            text1, text2 = (doc["text"] for doc in self.index.retrieve_docs([name1, name2]))
+            chains = settle_chains(chains, text1, text2)
+        return chains
 
     def chains_many(self, name: str, names: Sequence[str], min_fragment_length: float = 1000.0,
-                    min_probability: float = 0.5) -> List[np.ndarray]:
+                    min_probability: float = 0.5, exact_bounds: bool = False) -> List[np.ndarray]:
         """:meth:`chains` of ``name`` against each of ``names``."""
-        return self._chains_many(
+        found = self._chains_many(
             self.index.doc_id(name), [self.index.doc_id(n) for n in names], min_fragment_length, min_probability
         )
+        if exact_bounds and any(len(c) for c in found):
+            text, *texts = (doc["text"] for doc in self.index.retrieve_docs([name, *names]))
+            found = [settle_chains(c, text, t) if len(c) else c for c, t in zip(found, texts)]
+        return found
 
     def _chains(self, doc_id1: int, doc_id2: int, min_fragment_length: float = 1000.0,
                 min_probability: float = 0.5) -> np.ndarray:
@@ -408,12 +426,12 @@ class FingerprintChainComparator(_BaseComparator):
         threshold = self.min_score(min_fragment_length, min_probability)
         return self.chains_of_prepared(self.prepare(entries1), self.prepare(entries2), threshold)
 
-    def chains_of_prepared(self, doc1: Prepared, doc2: Prepared, min_weight: float) -> np.ndarray:
-        """Chains of weight at least ``min_weight`` (see :meth:`min_score`) of two
+    def chains_of_prepared(self, doc1: Prepared, doc2: Prepared, min_score: float) -> np.ndarray:
+        """Chains of score at least ``min_score`` (see :meth:`min_score`) of two
         documents prepared with :meth:`prepare`, ordered by position in the first."""
         # Unweighted, a chain cannot outweigh the distinct fingerprints the documents share.
-        min_shared = 0.0 if self.weighting is not None else min_weight
-        return self._filter_chains(self._summaries(doc1, doc2, min_shared), min_weight)
+        min_shared = 0.0 if self.weighting is not None else min_score
+        return self._filter_chains(self._summaries(doc1, doc2, min_shared), min_score)
 
     def _summaries(self, doc1: Prepared, doc2: Prepared, min_shared: float = 0.0) -> np.ndarray:
         """Every cluster of shared fingerprints of two prepared documents, as a
@@ -427,51 +445,29 @@ class FingerprintChainComparator(_BaseComparator):
         )
         weight, n_fp, lo1, hi1, lo2, hi2 = cluster_summaries(labels, fp, p1, p2, self._weights(fp))
         chains = np.empty(len(weight), dtype=CHAIN_DTYPE)
-        chains["weight"] = weight
+        chains["score"] = weight
         chains["n_fingerprints"] = n_fp
-        slack = self._loose_end_slack
-        chains["start1"], chains["strict_end1"], chains["loose_end1"] = lo1, hi1 + 1, loose_ends(hi1, doc1[2], slack)
-        chains["start2"], chains["strict_end2"], chains["loose_end2"] = lo2, hi2 + 1, loose_ends(hi2, doc2[2], slack)
+        chains["start1"], chains["end1"] = lo1, hi1 + 1
+        chains["start2"], chains["end2"] = lo2, hi2 + 1
         return chains
-
-    @property
-    def _loose_end_slack(self) -> int:
-        """Fallback of :func:`loose_ends` when a document has no fingerprint after
-        the chain: ``(k + w)`` average words.  Winnowing selects a k-gram in every
-        window of ``w``, so had the document gone on for ``k + w - 1`` more tokens
-        it would have had another fingerprint: it ends (or its fingerprints do)
-        within about that many words of the last matched start."""
-        k, w = self.index_metadata["length"], self.index_metadata["window_size"]
-        return int(round((k + w) * _AVG_CHARS_PER_WORD))
 
     @staticmethod
     def _filter_chains(chains: np.ndarray, threshold: float) -> np.ndarray:
-        kept = chains[chains["weight"] >= threshold]
+        kept = chains[chains["score"] >= threshold]
         return kept[np.argsort(kept["start1"], kind="stable")]
 
 
-def loose_ends(last_starts: np.ndarray, sorted_positions: np.ndarray, slack: int) -> np.ndarray:
-    """Loose end (exclusive character offset) of chains whose last matched k-gram
-    starts at ``last_starts``, in a document whose fingerprint positions are
-    ``sorted_positions`` (increasing): the start of the document's first fingerprint
-    after the last matched one, which the passage does not include, or
-    ``last_start + 1 + slack`` when there is none (the document ends soon after; see
-    ``FingerprintChainComparator._loose_end_slack``).
-
-    The strict end of a chain is ``last_start + 1``: the passage certainly reaches
-    the last matched k-gram.  Its true end lies between the two; in a compact
-    index (``min_df >= 2``), where singletons are gone, the next fingerprint may be
-    far and the loose end is loose indeed.
-    """
-    last_starts = np.asarray(last_starts, dtype=np.int64)
-    sorted_positions = np.asarray(sorted_positions, dtype=np.int64)
-    fallback = last_starts + 1 + slack
-    if not len(sorted_positions) or not len(last_starts):
-        return fallback
-    following = np.searchsorted(sorted_positions, last_starts, side="right")
-    has_next = following < len(sorted_positions)
-    next_start = sorted_positions[np.minimum(following, len(sorted_positions) - 1)]
-    return np.where(has_next, next_start, fallback)
+def settle_chains(chains: np.ndarray, text1: str, text2: str) -> np.ndarray:
+    """A copy of ``chains`` (:data:`CHAIN_DTYPE`) with the exact spans of the
+    passages in ``text1`` and ``text2``, the texts of the two documents they were
+    computed from (see ``utils.exact_bounds``: each span is extended token by token
+    from the matched k-grams, in lock-step in the two texts)."""
+    settled = chains.copy()
+    for c in settled:
+        c["start1"], c["end1"], c["start2"], c["end2"] = utils.exact_bounds(
+            text1, text2, int(c["start1"]), int(c["end1"]), int(c["start2"]), int(c["end2"])
+        )
+    return settled
 
 
 class RarityWeighting:
@@ -647,13 +643,22 @@ def cluster_rectangle(
 ) -> np.ndarray:
     """Cluster matched position pairs by rectangle-neighbourhood connected components.
 
-    Two points are *connected* iff both ``|Δpos| <= position_threshold`` and
-    ``|Δoffset| <= offset_threshold``; connected components form the clusters.
-    Components with fewer than ``min_cluster_size`` points are noise.
+    Two points are *connected* iff ``|Δoffset| <= offset_threshold`` and the gap
+    between them in *one* of the two documents is at most ``position_threshold``:
+    ``min(|Δpos|, |Δpos + Δoffset|) <= position_threshold``, where ``Δpos`` is the
+    gap in the first document and ``Δpos + Δoffset`` the gap in the second.  An
+    insertion between two matches widens the gap in the document that received it
+    by its length, so measuring the gap in the other document makes an insertion of
+    up to ``offset_threshold`` characters tolerated whichever document it is in, and
+    the criterion symmetric in the two documents; with no insertion both gaps are
+    equal and the criterion is the plain rectangle.  Connected components form the
+    clusters.  Components with fewer than ``min_cluster_size`` points are noise.
 
     Points are swept in ``pos`` order, each one unioned with the following points
-    while ``Δpos`` stays within the threshold, so the cost grows with the number of
-    neighbouring pairs rather than quadratically with the number of points.
+    while ``Δpos`` stays within ``position_threshold + offset_threshold`` (beyond
+    it, the gap in the second document exceeds ``position_threshold`` too), so the
+    cost grows with the number of neighbouring pairs rather than quadratically with
+    the number of points.
 
     Parameters
     ----------
@@ -674,15 +679,22 @@ def cluster_rectangle(
         return labels
     order = np.argsort(pos, kind="mergesort")
     parent = np.arange(n)
+    reach = position_threshold + offset_threshold
     for a in range(n):
         ia = order[a]
         pa, oa = pos[ia], offset[ia]
         for b in range(a + 1, n):
             ib = order[b]
-            if pos[ib] - pa > position_threshold:
+            gap1 = pos[ib] - pa
+            if gap1 > reach:
                 break
             d = offset[ib] - oa
-            if d <= offset_threshold and d >= -offset_threshold:
+            if d > offset_threshold or d < -offset_threshold:
+                continue
+            gap2 = gap1 + d  # the gap in the second document
+            if gap2 < 0:
+                gap2 = -gap2
+            if gap1 <= position_threshold or gap2 <= position_threshold:
                 ra, rb = _find(parent, ia), _find(parent, ib)
                 if ra != rb:
                     if ra < rb:

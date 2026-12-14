@@ -39,6 +39,7 @@ dependencies = [
     "numba",
     "numpy",
     "orjson",
+    "pandas",
     "psutil",
     "scipy",
     "tqdm",

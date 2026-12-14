@@ -25,10 +25,15 @@ them is a one-way step: such an index can no longer be merged with others.
 
 Files
 -----
-- ``meta.json``: winnower parameters, ``"heads"`` (``K``) and ``"min_df"``
+- ``meta.json``: winnower parameters, ``"heads"`` (``K``), ``"min_df"`` and
+  ``"corpus_files"`` (the paths of the corpus files the documents come from)
 - ``forward_bounds.npy`` (uint64, ``n_docs + 1``), ``forward_entries.npy`` (uint64,
   one packed ``(fingerprint id, position)`` per entry): the forward index
-- ``doc_names.npy`` (bytes ``S<W>``, ``n_docs``): the UTF-8 names, NUL-padded
+- ``doc_infos.npy`` (structured, ``n_docs``): per document, its ``name`` (UTF-8,
+  NUL-padded to ``S<W>``) and the location of its JSONL line in the corpus: the
+  ``file`` (an index into ``"corpus_files"``, or ``NO_FILE`` when unknown), and the
+  byte ``offset`` and ``length`` of the line (line terminator excluded) in the
+  decompressed corpus file
 - ``df.npy`` (uint32, ``n_fps``): the document frequency of every fingerprint id
 - ``heads.npy`` (uint64, ``sum(min(df, K))``): the posting heads, concatenated in id order
 - ``head_blocks.npy`` (uint64, ``n_fps / HEAD_BLOCK + 1``): offsets into ``heads.npy``
@@ -48,6 +53,13 @@ bits, so documents are indexed up to their first ``2**POSITION_BITS`` characters
 
 Since doc ids follow the name hashes, name -> id is a binary search over the stored names.
 
+The document locations let :meth:`ForwardIndex.retrieve_doc` read a document back
+from its corpus file: a direct seek in a plain ``.jsonl`` file, the decompression
+of one block in a ``.jsonl.gz`` or ``.jsonl.zst`` file in its seekable layout
+(``seekable.make_seekable``; the offsets are those of the decompressed stream, so
+converting a file does not change them).  The paths are stored as given to the
+indexer.
+
 ``head_blocks`` holds the offset of the head of every ``HEAD_BLOCK``-th fingerprint
 id (plus the total); within a block, the offsets follow from ``df``.  
 
@@ -59,17 +71,25 @@ written without them (``fingerprint_hashes=False``).
 
 import json
 import os
-from typing import List, Optional, Sequence, Tuple, Union
+from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 
 import numpy as np
+import orjson
 from numba import njit
 
-from . import winnower
+from . import utils, winnower
 
 DOC_ID_DTYPE = np.uint64
 MAX_DOC_NAME_BYTES = 255  # of the UTF-8 encoding of a document name
 DF_DTYPE = np.uint32
 ENTRY_DTYPE = np.uint64  # a packed forward entry
+
+# The location of a document's JSONL line in the corpus: the corpus file (an index
+# into the "corpus_files" list of meta.json), and the byte offset and length of the
+# line in the decompressed file.
+LOCATION_DTYPE = np.dtype([("file", np.uint32), ("offset", np.uint64), ("length", np.uint32)])
+NO_FILE = 2**32 - 1  # the file of a document whose location is unknown
+NO_LOCATION = (NO_FILE, 0, 0)
 
 # A packed entry: fingerprint id << POSITION_BITS | position (character offset).
 FP_BITS, POSITION_BITS = 40, 24
@@ -88,13 +108,14 @@ FINGERPRINTS_FILE = "fingerprints.npy"
 FINGERPRINT_BLOCKS_FILE = "fingerprint_blocks.npy"
 FORWARD_BOUNDS_FILE = "forward_bounds.npy"
 FORWARD_ENTRIES_FILE = "forward_entries.npy"
-DOC_NAMES_FILE = "doc_names.npy"
+DOC_INFOS_FILE = "doc_infos.npy"
 DF_FILE = "df.npy"
 HEADS_FILE = "heads.npy"
 HEAD_BLOCKS_FILE = "head_blocks.npy"
 
 META_HEADS_KEY = "heads"
 META_MIN_DF_KEY = "min_df"
+META_CORPUS_FILES_KEY = "corpus_files"
 
 
 # ---------------------------------------------------------------------------
@@ -114,14 +135,17 @@ class ForwardIndex:
     def __init__(self, index_dir: str, df_in_memory: bool = False):
         self.index_dir = index_dir
         self._meta, self._k, self._min_df = read_meta(index_dir)
+        self._corpus_files = read_corpus_files(index_dir)
 
         def load(name):
             return np.load(os.path.join(index_dir, name), mmap_mode="r")
 
         self._forward = _Lists(load(FORWARD_BOUNDS_FILE), load(FORWARD_ENTRIES_FILE))
-        if not os.path.isfile(os.path.join(index_dir, DOC_NAMES_FILE)):
-            raise ValueError(f"{index_dir} has no {DOC_NAMES_FILE}: an index of an older format; rebuild it")
-        self._doc_names = _DocNames(load(DOC_NAMES_FILE))
+        if not os.path.isfile(os.path.join(index_dir, DOC_INFOS_FILE)):
+            raise ValueError(f"{index_dir} has no {DOC_INFOS_FILE}: an index of an older format; rebuild it")
+        self._doc_infos = load(DOC_INFOS_FILE)
+        check_doc_infos_dtype(self._doc_infos)
+        self._doc_names = _DocNames(self._doc_infos["name"])
         self.df = np.load(os.path.join(index_dir, DF_FILE), mmap_mode=None if df_in_memory else "r")
         self._heads = load(HEADS_FILE)
         self._head_blocks = np.load(os.path.join(index_dir, HEAD_BLOCKS_FILE))
@@ -183,10 +207,68 @@ class ForwardIndex:
     def doc_name(self, doc_id: int) -> str:
         return self._doc_names[doc_id]
 
+    def doc_names(self, doc_ids: Sequence[int]) -> List[str]:
+        """The names of several doc ids at once (one fancy-indexing read)."""
+        return self._doc_names.names(np.asarray(doc_ids, dtype=np.int64))
+
     def doc_id(self, name: str) -> int:
         """Doc id of ``name`` (``KeyError`` if absent); a binary search over the
         hashes of the stored names."""
         return self._doc_names.doc_id(name)
+
+    @property
+    def corpus_files(self) -> List[str]:
+        """The corpus files the documents were indexed from, as given to the indexer
+        (the ``file`` of a document location indexes this list)."""
+        return list(self._corpus_files)
+
+    def doc_locations(self, doc_ids: Sequence[int]) -> np.ndarray:
+        """The ``LOCATION_DTYPE`` records ``(file, offset, length)`` of several doc
+        ids: where each document's JSONL line is in its corpus file (see the module
+        docstring); ``file`` is ``NO_FILE`` when the index did not record it."""
+        ids = np.asarray(doc_ids, dtype=np.int64)
+        infos = self._doc_infos[ids]
+        locations = np.empty(len(ids), dtype=LOCATION_DTYPE)
+        for field in LOCATION_DTYPE.names:
+            locations[field] = infos[field]
+        return locations
+
+    def doc_location(self, doc_id: int) -> Optional[Tuple[str, int, int]]:
+        """``(corpus file, byte offset, byte length)`` of the JSONL line of a document
+        in the decompressed corpus file, or None if the index did not record it."""
+        info = self._doc_infos[doc_id]
+        file = int(info["file"])
+        if file == NO_FILE:
+            return None
+        return self._corpus_files[file], int(info["offset"]), int(info["length"])
+
+    def retrieve_docs(self, names: Sequence[str]) -> List[Dict[str, Any]]:
+        """Read the documents ``names`` back from their corpus files (parsed JSON
+        lines, normalised to have ``"id"`` and ``"text"``), in the order given.  The
+        reads are grouped by file and sorted by offset; each costs the decompression
+        of one block of a seekable corpus file (see ``utils.read_lines_at``).
+        ``KeyError`` for a name the index does not hold, ``ValueError`` for one
+        whose location it did not record."""
+        return self.retrieve_docs_by_id([self.doc_id(name) for name in names])
+
+    def retrieve_docs_by_id(self, doc_ids: Sequence[int]) -> List[Dict[str, Any]]:
+        """:meth:`retrieve_docs` on internal document ids."""
+        locations = self.doc_locations(doc_ids)
+        by_file: Dict[int, List[int]] = {}
+        for k, file in enumerate(locations["file"].tolist()):
+            if file == NO_FILE:
+                raise ValueError(f"the index did not record the corpus location of {self.doc_name(int(doc_ids[k]))!r}")
+            by_file.setdefault(file, []).append(k)
+        docs: List[Optional[Dict[str, Any]]] = [None] * len(doc_ids)
+        for file, ks in by_file.items():
+            spans = [(int(locations["offset"][k]), int(locations["length"][k])) for k in ks]
+            for k, line in zip(ks, utils.read_lines_at(self._corpus_files[file], spans)):
+                docs[k] = utils.normalise_json(orjson.loads(line))
+        return docs  # type: ignore[return-value]
+
+    def retrieve_doc(self, name: str) -> Dict[str, Any]:
+        """Read the document ``name`` back from its corpus file (see :meth:`retrieve_docs`)."""
+        return self.retrieve_docs([name])[0]
 
     # -------------------------------------------------------------- fingerprints
 
@@ -308,6 +390,8 @@ class ForwardIndex:
         k: int,
         min_df: int = 1,
         fingerprint_hashes: bool = True,
+        doc_locations: Optional[np.ndarray] = None,
+        corpus_files: Sequence[str] = (),
     ) -> None:
         """Write prepared arrays as an index directory, validating them and deriving
         the block arrays.
@@ -318,10 +402,13 @@ class ForwardIndex:
         the ``min(df, k)`` head entries of every fingerprint id.  ``df`` must be at
         least ``min_df`` throughout, and only an index with ``min_df >= 2`` may leave
         out the hash table (``fingerprint_hashes=False``; ``fingerprints`` still
-        defines the ids).
+        defines the ids).  ``doc_locations``, by doc id, are ``LOCATION_DTYPE``
+        records whose ``file`` indexes ``corpus_files`` (or is ``NO_FILE``); without
+        them, the locations are recorded as unknown.
         """
         meta = winnower.Winnower.from_metadata(meta).to_metadata()
-        doc_names = encode_doc_names(doc_names)
+        doc_infos = encode_doc_infos(doc_names, doc_locations, len(corpus_files))
+        doc_names = doc_infos["name"]
         check_doc_name_order(doc_names)
         fingerprints = np.ascontiguousarray(fingerprints, dtype=np.uint64)
         forward_bounds = np.ascontiguousarray(forward_bounds, dtype=np.uint64)
@@ -357,11 +444,11 @@ class ForwardIndex:
             save(FINGERPRINT_BLOCKS_FILE, fingerprints[::FINGERPRINT_BLOCK])
         save(FORWARD_BOUNDS_FILE, forward_bounds)
         save(FORWARD_ENTRIES_FILE, packed)
-        save(DOC_NAMES_FILE, doc_names)
+        save(DOC_INFOS_FILE, doc_infos)
         save(DF_FILE, df)
         save(HEADS_FILE, heads)
         save(HEAD_BLOCKS_FILE, head_blocks(df, k))
-        write_meta(index_dir, meta, k, min_df)
+        write_meta(index_dir, meta, k, min_df, corpus_files)
 
 
 
@@ -406,19 +493,32 @@ def replace_fp_ids(packed: np.ndarray, fp_ids: np.ndarray) -> np.ndarray:
 # ---------------------------------------------------------------------------
 
 
-def write_meta(index_dir: str, meta: dict, k: int, min_df: int) -> None:
+def write_meta(index_dir: str, meta: dict, k: int, min_df: int, corpus_files: Sequence[str] = ()) -> None:
     """Write ``meta.json`` (last: its presence marks a complete index directory)."""
     with open(os.path.join(index_dir, META_FILE), "w", encoding="utf-8") as f:
-        json.dump({**meta, META_HEADS_KEY: int(k), META_MIN_DF_KEY: int(min_df)}, f)
+        json.dump(
+            {**meta, META_HEADS_KEY: int(k), META_MIN_DF_KEY: int(min_df), META_CORPUS_FILES_KEY: [str(p) for p in corpus_files]},
+            f,
+        )
 
 
 def read_meta(index_dir: str) -> Tuple[dict, int, int]:
     """``(winnower metadata, K, min_df)`` of an index directory."""
+    meta = _load_meta(index_dir)
+    return winnower.Winnower.from_metadata(meta).to_metadata(), int(meta[META_HEADS_KEY]), int(meta[META_MIN_DF_KEY])
+
+
+def read_corpus_files(index_dir: str) -> List[str]:
+    """The ``"corpus_files"`` list of an index directory's ``meta.json``."""
+    return [str(p) for p in _load_meta(index_dir).get(META_CORPUS_FILES_KEY, [])]
+
+
+def _load_meta(index_dir: str) -> dict:
     with open(os.path.join(index_dir, META_FILE), "r", encoding="utf-8") as f:
         meta = json.load(f)
     if META_HEADS_KEY not in meta or META_MIN_DF_KEY not in meta:
         raise ValueError(f"{index_dir} is an index of an older format: rebuild it")
-    return winnower.Winnower.from_metadata(meta).to_metadata(), int(meta[META_HEADS_KEY]), int(meta[META_MIN_DF_KEY])
+    return meta
 
 
 def head_lengths(df: np.ndarray, k: int) -> np.ndarray:
@@ -489,11 +589,58 @@ def check_heads(df: np.ndarray, heads: np.ndarray, k: int, n_docs: int, min_df: 
             raise ValueError("each head must be increasing")
 
 
-def write_doc_names(index_dir: str, doc_names: Union[Sequence[str], np.ndarray]) -> None:
-    """Write ``doc_names.npy`` (names in doc id order, see :func:`doc_name_order`)."""
-    doc_names = encode_doc_names(doc_names)
-    check_doc_name_order(doc_names)
-    np.save(os.path.join(index_dir, DOC_NAMES_FILE), doc_names)
+def write_doc_infos(
+    index_dir: str,
+    doc_names: Union[Sequence[str], np.ndarray],
+    doc_locations: Optional[np.ndarray] = None,
+    n_files: Optional[int] = None,
+) -> None:
+    """Write ``doc_infos.npy``: the names (in doc id order, see :func:`doc_name_order`)
+    with their locations (see :func:`encode_doc_infos`)."""
+    doc_infos = encode_doc_infos(doc_names, doc_locations, n_files)
+    check_doc_name_order(doc_infos["name"])
+    np.save(os.path.join(index_dir, DOC_INFOS_FILE), doc_infos)
+
+
+def doc_info_dtype(name_width: int) -> np.dtype:
+    """The record dtype of ``doc_infos.npy``: a ``name`` of ``name_width`` bytes and
+    the ``LOCATION_DTYPE`` fields."""
+    return np.dtype([("name", f"S{name_width}")] + LOCATION_DTYPE.descr)
+
+
+def encode_doc_infos(
+    doc_names: Union[Sequence[str], np.ndarray],
+    doc_locations: Optional[np.ndarray] = None,
+    n_files: Optional[int] = None,
+) -> np.ndarray:
+    """The ``doc_infos`` records of documents: their names (see
+    :func:`encode_doc_names`) and their ``LOCATION_DTYPE`` locations, which default
+    to unknown (``NO_LOCATION``).  With ``n_files``, every known ``file`` must be
+    smaller than it (an index into the corpus file list)."""
+    names = encode_doc_names(doc_names)
+    infos = np.empty(len(names), dtype=doc_info_dtype(names.dtype.itemsize))
+    infos["name"] = names
+    if doc_locations is None:
+        infos["file"] = NO_FILE
+        infos["offset"] = 0
+        infos["length"] = 0
+    else:
+        doc_locations = np.asarray(doc_locations, dtype=LOCATION_DTYPE)
+        if doc_locations.shape != (len(names),):
+            raise ValueError(f"doc_locations must hold one record per document ({len(names)})")
+        for field in LOCATION_DTYPE.names:
+            infos[field] = doc_locations[field]
+        files = infos["file"]
+        if n_files is not None and np.any((files != NO_FILE) & (files >= n_files)):
+            raise ValueError(f"document locations refer to a corpus file beyond the {n_files} listed")
+    return infos
+
+
+def check_doc_infos_dtype(doc_infos: np.ndarray) -> None:
+    """Raise unless ``doc_infos`` is a 1-d array of :func:`doc_info_dtype` records."""
+    names = doc_infos.dtype.names
+    if doc_infos.ndim != 1 or names is None or set(names) != {"name", *LOCATION_DTYPE.names} or doc_infos.dtype["name"].kind != "S":
+        raise ValueError(f"{DOC_INFOS_FILE} must be a 1-d array of (name, file, offset, length) records")
 
 
 def encode_doc_name(name) -> bytes:
@@ -621,7 +768,7 @@ class _DocNames:
 
     def __init__(self, names: np.ndarray):
         if names.dtype.kind != "S" or names.ndim != 1:
-            raise ValueError(f"{DOC_NAMES_FILE} must be a 1-d fixed-width bytes array")
+            raise ValueError(f"the names of {DOC_INFOS_FILE} must be a 1-d fixed-width bytes array")
         self._names = names
 
     def __len__(self) -> int:
@@ -629,6 +776,10 @@ class _DocNames:
 
     def __getitem__(self, i: int) -> str:
         return bytes(self._names[i]).decode("utf-8")
+
+    def names(self, ids: np.ndarray) -> List[str]:
+        """The names of an array of ids (``tolist`` strips the NUL padding)."""
+        return [name.decode("utf-8") for name in self._names[ids].tolist()]
 
     def doc_id(self, name: str) -> int:
         try:

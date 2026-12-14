@@ -34,12 +34,13 @@ def build_test_set(rng):
     def positive(name, source_name, tokens):
         passage = list(tokens[50:150])
         passage[50] = "edited"
-        before = [{"doc_id": "pad-b", "added": " ".join(pseudo_words(rng, 40))}]
-        after = [{"doc_id": "pad-a", "added": " ".join(pseudo_words(rng, 60))}]
-        text = " ".join([before[0]["added"], " ".join(passage), after[0]["added"]])
+        before, after = " ".join(pseudo_words(rng, 40)), " ".join(pseudo_words(rng, 60))
+        text = " ".join([before, " ".join(passage), after])
+        start = len(before) + 1
         return {
             "id": name, "type": "positive", "source_doc_id": source_name, "text": text,
-            "before": before, "after": after, "oracle_score": 650.0, "fragment_length": 700, "nb_edits": 1,
+            "passage_span": [start, start + len(" ".join(passage))], "padding_doc_ids": ["pad-b", "pad-a"],
+            "oracle_score": 650.0, "fragment_length": 700, "nb_edits": 1,
         }
 
     for name, tokens in sources:
@@ -47,7 +48,7 @@ def build_test_set(rng):
         test_docs.append({"id": f"{name}-neg", "type": "negative", "source_doc_id": name, "text": " ".join(pseudo_words(rng, 300))})
     test_docs.append(positive("src-0-bis", "src-0", sources[0][1]))
     # A test document whose source is not in the corpus, and one of unknown type.
-    test_docs.append({"id": "orphan-pos", "type": "positive", "source_doc_id": "missing", "text": " ".join(pseudo_words(rng, 100)), "before": [], "after": []})
+    test_docs.append({"id": "orphan-pos", "type": "positive", "source_doc_id": "missing", "text": " ".join(pseudo_words(rng, 100)), "passage_span": [0, 10]})
     test_docs.append({"id": "odd", "type": "other", "source_doc_id": "src-1", "text": "x y z"})
     return sources, test_docs
 
@@ -74,16 +75,23 @@ def setup(tmp_path_factory):
 def test_passage_span_and_helpers():
     doc = {"text": "aa bb PASSAGE cc", "before": [{"added": "aa"}, {"added": "bb"}], "after": [{"added": "cc"}]}
     assert ev.passage_span(doc) == (6, 13) and doc["text"][6:13] == "PASSAGE"
-    assert ev.passage_span({"text": "PASSAGE"}) == (0, 7)
+    assert ev.passage_span({"text": "PASSAGE", "before": [], "after": []}) == (0, 7)
+    # The recorded span takes precedence; without any span information, no guess.
+    assert ev.passage_span({**doc, "passage_span": [3, 13]}) == (3, 13)
+    assert ev.passage_span({"id": "x", "text": "PASSAGE", "passage_span": [0, 7]}) == (0, 7)
+    with pytest.raises(ValueError, match="x-pos"):
+        ev.passage_span({"id": "x-pos", "text": "PASSAGE"})
     assert ev._iou((0, 10), (5, 15)) == pytest.approx(5 / 15)
     assert ev._iou((0, 10), (20, 30)) == 0.0
     assert ev.auc(np.array([3.0, 4.0]), np.array([1.0, 2.0])) == 1.0
     assert ev.auc(np.array([1.0, 2.0]), np.array([3.0, 4.0])) == 0.0
     assert ev.auc(np.array([1.0, 2.0]), np.array([1.0, 2.0])) == 0.5
     assert ev.auc(np.array([]), np.array([1.0])) is None
-    loc = ev.localisation({"start": 110, "strict_end": 180, "loose_end": 260}, (100, 200))
-    assert (loc["start_error"], loc["strict_undershoot"], loc["loose_overshoot"]) == (10, 20, 60)
-    assert loc["strict_iou"] == pytest.approx(70 / 100) and loc["loose_iou"] == pytest.approx(90 / 160)
+    loc = ev.localisation({"start": 110, "end": 180}, (100, 200))
+    assert (loc["start_error"], loc["end_undershoot"]) == (10, 20) and loc["iou"] == pytest.approx(70 / 100)
+    assert set(loc) == {"start_error", "end_undershoot", "iou"}
+    loc = ev.localisation({"start": 110, "end": 180, "exact_start": 95, "exact_end": 200}, (100, 200))
+    assert (loc["exact_start_error"], loc["exact_end_error"]) == (-5, 0) and loc["exact_iou"] == pytest.approx(100 / 105)
 
 
 def test_load_test_docs_resolves_ids_and_skips_the_rest(setup):
@@ -113,19 +121,22 @@ def test_pairs_separate_positives_from_negatives_and_locate_the_passage(setup):
     assert summary["positive_scores"]["q00"] > summary["threshold"] > 0
     loc = summary["localisation"]
     assert loc["n"] == N_SOURCES + 1
-    # The chain starts at or after the passage and stops short of its end, by at
-    # most the window of k-grams not selected; the loose end runs on by the slack.
+    # The recorded span starts at or after the passage and stops short of its end,
+    # by at most the window of k-grams not selected; settled against the texts,
+    # the exact span is the passage itself (the padding words differ from the source).
     tolerance = (LENGTH + WINDOW) * CHARS_PER_TOKEN
     assert 0 <= loc["start_error"]["q05"] and loc["start_error"]["q95"] <= tolerance
-    assert 0 <= loc["strict_undershoot"]["q05"] and loc["strict_undershoot"]["q95"] <= tolerance
-    assert loc["strict_span_inside_truth"] == 1.0
-    assert loc["strict_iou"]["median"] > 0.8 and loc["loose_iou"]["median"] > 0.8
+    assert 0 <= loc["end_undershoot"]["q05"] and loc["end_undershoot"]["q95"] <= tolerance
+    assert loc["span_inside_truth"] == 1.0 and loc["iou"]["median"] > 0.8
+    assert loc["exact_start_error"]["median"] == 0 and loc["exact_end_error"]["median"] == 0
+    assert loc["exact_iou"]["median"] == 1.0 and loc["exact_span_equals_truth"] >= 0.8 and loc["exact_span_inside_truth"] >= 0.8
     for r in records:
         assert (r["detected"], r["probability"] > 0.5) == ((r["type"] == "positive"),) * 2
         if r["type"] == "positive":
             c = r["chain"]
-            assert c["start"] < c["strict_end"] <= c["loose_end"]
-            assert c["source_start"] >= 50 * CHARS_PER_TOKEN and c["source_strict_end"] <= 150 * CHARS_PER_TOKEN
+            assert c["exact_start"] <= c["start"] < c["end"] <= c["exact_end"]
+            assert c["source_start"] >= 50 * CHARS_PER_TOKEN and c["source_end"] <= 150 * CHARS_PER_TOKEN
+            assert c["source_exact_start"] <= c["source_start"] and c["source_exact_end"] >= c["source_end"]
         else:
             assert r["chain"] is None and r["score"] == 0.0
 
@@ -146,10 +157,10 @@ def test_clustering_links_positives_to_their_source(setup):
     assert "linked" in {bis["outcome"], pos["outcome"]}
     for name in (f"src-{i}-pos" for i in range(1, N_SOURCES)):
         r = by_name[name]
-        assert r["outcome"] == "linked" and r["n_edges_to_others"] == 0 and r["weight"] > 0
-        assert r["localisation"]["strict_iou"] > 0.8
+        assert r["outcome"] == "linked" and r["n_edges_to_others"] == 0 and r["score"] > 0
+        assert r["localisation"]["iou"] > 0.8 and r["localisation"]["exact_iou"] > 0.8
         (edge,) = r["edges"]
-        assert {edge["doc"], edge["other"]} == {name, r["source_doc_id"]}
+        assert {edge["doc1"], edge["doc2"]} == {name, r["source_doc_id"]}
     for name in (f"src-{i}-neg" for i in range(N_SOURCES)):
         assert by_name[name]["outcome"] == "clean" and by_name[name]["n_edges"] == 0
 

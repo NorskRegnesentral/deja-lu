@@ -20,7 +20,7 @@ Usage::
 
     python -m experiments.tune_clustering test_documents.jsonl results.csv \\
         --corpus_dir /cluster/work/projects/nn9850k/hplt \\
-        --grid edit_rate=0.02,0.05,0.1 min_probability=0.5,0.9 offset_threshold=65,150 \\
+        --grid edit_rate=0.1,0.2,0.3 min_probability=0.5,0.9 offset_threshold=65,150 \\
         --base omega=10 --levels pairs,clustering --rank_by recall_at_zero_fp
 
 ``--corpus_dir`` looks for the compact indexes ``finalindex(k,w,K)`` (or a single
@@ -53,7 +53,7 @@ INDEX_NAME = re.compile(r"^(final|partial)index\((\d+),(\d+),(\d+)\)")
 PARAM_COLUMNS = tuple(f.name for f in dataclasses.fields(ClusteringParams))
 PAIR_COLUMNS = ("threshold", "recall", "false_positive_rate", "auc", "recall_at_zero_fp")
 PAIR_SCORE_COLUMNS = (("positive_scores", "q05"), ("positive_scores", "q50"), ("negative_scores", "q95"), ("negative_scores", "q100"))
-PAIR_LOCALISATION_COLUMNS = ("start_error", "strict_undershoot", "loose_overshoot", "strict_iou", "loose_iou")
+PAIR_LOCALISATION_COLUMNS = ("start_error", "end_undershoot", "iou", "exact_start_error", "exact_end_error", "exact_iou")
 CLUSTERING_COLUMNS = (
     "linked", "linked_other", "missed", "false_positive_rate", "source_was_candidate", "linked_given_candidate",
     "negatives_source_was_candidate", "edges_to_others_per_doc",
@@ -125,7 +125,7 @@ def sweep(
     columns = ["index", "k", "w", "K", *PARAM_COLUMNS]
     columns += [f"pairs_{c}" for c in PAIR_COLUMNS] + [f"pairs_{a}_{b}" for a, b in PAIR_SCORE_COLUMNS]
     columns += [f"pairs_{c}_median" for c in PAIR_LOCALISATION_COLUMNS]
-    columns += [f"clustering_{c}" for c in CLUSTERING_COLUMNS] + ["clustering_strict_iou_median", "note"]
+    columns += [f"clustering_{c}" for c in CLUSTERING_COLUMNS] + ["clustering_iou_median", "note"]
     rows: List[Dict[str, Any]] = []
     new_file = not os.path.isfile(output_csv) or os.path.getsize(output_csv) == 0
     os.makedirs(os.path.dirname(os.path.abspath(output_csv)), exist_ok=True)
@@ -176,7 +176,7 @@ def flatten(summary: Dict[str, Any]) -> Dict[str, Any]:
     if clustering:
         row.update({f"clustering_{c}": clustering.get(c) for c in CLUSTERING_COLUMNS})
         loc = clustering.get("localisation") or {}
-        row["clustering_strict_iou_median"] = (loc.get("strict_iou") or {}).get("median")
+        row["clustering_iou_median"] = (loc.get("iou") or {}).get("median")
     return row
 
 

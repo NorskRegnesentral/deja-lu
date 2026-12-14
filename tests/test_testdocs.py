@@ -56,6 +56,19 @@ def test_chunk_max_keeps_words_and_bounds():
     assert " ".join(chunks) == text
 
 
+def test_head_and_tail_chunks_reach_their_length():
+    text = "A one. B two. C three."
+    assert testdocs.head_chunk(text, 10) == "A one. B two."
+    assert testdocs.tail_chunk(text, 10) == "B two. C three."
+    assert testdocs.head_chunk(text, 6) == "A one." and testdocs.tail_chunk(text, 8) == "C three."
+    assert testdocs.head_chunk(text, 100) == text and testdocs.tail_chunk(text, 100) == text
+    assert testdocs.tail_chunk("", 10) == ""
+    # A chunk reaches the asked length within one unit, taken from the right end.
+    long_text = make_text(random.Random(1), 60)
+    for chunk, ok in ((testdocs.head_chunk(long_text, 300), long_text.startswith), (testdocs.tail_chunk(long_text, 300), long_text.endswith)):
+        assert ok(chunk) and 300 <= len(chunk) < 350
+
+
 def test_test_doc_id():
     assert testdocs.test_doc_id("abcdefgh", testdocs.POSITIVE) == "abcd-pos"
     assert testdocs.test_doc_id("abcdefgh", testdocs.NEGATIVE) == "abcd-neg"
@@ -204,9 +217,42 @@ def test_pad_before_and_after(positive_generator):
     if meta["after"]:
         assert padded.endswith(meta["after"][-1]["added"])
     assert all(p["doc_id"].startswith("other") for p in meta["before"] + meta["after"])
+    # The span locates the text within the padding, which is listed by document id.
+    start, end = meta["passage_span"]
+    assert padded[start:end] == text
+    assert start == sum(len(p["added"]) + 1 for p in meta["before"])
+    assert meta["padding_doc_ids"] == [p["doc_id"] for p in meta["before"] + meta["after"]]
 
     positive_generator.target_length = 0
-    assert positive_generator.pad(text) == (text, {"before": [], "after": []})
+    expected = {"before": [], "after": [], "passage_span": [0, len(text)], "padding_doc_ids": []}
+    assert positive_generator.pad(text) == (text, expected)
+
+
+def test_padding_documents_are_used_once_until_the_sample_is_exhausted(positive_generator, capsys):
+    # Five padding documents of about 700 characters, two to four of them per padding
+    # of 800 characters: no document is reused until all five have been used.
+    text = "x" * 400
+    all_ids = {doc["id"] for doc in positive_generator.other_corpus.data}
+    drawn, first_pass = [], set()
+    while len(drawn) < len(all_ids):
+        ids = positive_generator.pad(text)[1]["padding_doc_ids"]
+        assert len(set(ids)) == len(ids)  # never the same document twice in one positive
+        if len(drawn) + len(ids) <= len(all_ids):
+            assert not set(ids) & set(drawn)  # no reuse before the sample is exhausted
+            first_pass.update(ids)
+        drawn += ids
+    assert set(drawn) == all_ids
+    positive_generator.pad(text)  # past the sample: documents are reused, with a warning
+    assert "reusing them (pass 2)" in capsys.readouterr().out
+    # Padding documents used by a previous run are left for last: a generator told
+    # the first-pass documents were used draws the others first.
+    rest = all_ids - first_pass
+    fresh = testdocs.PositiveGenerator(
+        positive_generator.corpus, positive_generator.other_corpus, sw_threshold=300, target_length=1200, slack=30,
+        used_padding_ids=first_pass,
+    )
+    ids = fresh.pad(text)[1]["padding_doc_ids"]
+    assert len(set(ids) & first_pass) == max(0, len(ids) - len(rest))
 
 
 def test_positive_sample(positive_generator):
@@ -219,6 +265,12 @@ def test_positive_sample(positive_generator):
     assert len(doc["text"]) >= 1200
     assert positive_generator.aligner.get_largest_region_score(doc["source_text"], doc["text"]) >= 300
     assert len(positive_generator.corpus.data) == 1
+    # The span is the edited passage between the paddings.
+    start, end = doc["passage_span"]
+    assert start == sum(len(p["added"]) + 1 for p in doc["before"])
+    assert end == len(doc["text"]) - sum(len(p["added"]) + 1 for p in doc["after"])
+    assert positive_generator.aligner.get_largest_region_score(doc["source_text"], doc["text"][start:end]) >= 300
+    assert doc["padding_doc_ids"] == [p["doc_id"] for p in doc["before"] + doc["after"]]
 
 
 # ------------------------------------------------------------------- pipeline
@@ -256,9 +308,16 @@ def test_append_until_skips_sources_used_by_other_jobs(tmp_path):
     assert testdocs.used_source_ids(str(path)) == {"x0000", "y0000"}
 
 
+def test_used_padding_ids(tmp_path):
+    path = tmp_path / "pos.jsonl"
+    assert testdocs.used_padding_ids(str(path)) == set()
+    write_jsonl(path, [{"id": "a-pos", "padding_doc_ids": ["o1", "o2"]}, {"id": "b-pos", "padding_doc_ids": ["o2", "o3"]}, {"id": "c-pos"}])
+    assert testdocs.used_padding_ids(str(path)) == {"o1", "o2", "o3"}
+
+
 def test_merge_test_documents(tmp_path):
     pos_path, neg_path, out_path = (str(tmp_path / f) for f in ("pos.jsonl", "neg.jsonl", "out.jsonl"))
-    write_jsonl(pos_path, [{"id": f"p{i}-pos", "text": "p", "source_doc_id": f"p{i}0000", "source_text": "s", "before": []} for i in range(3)])
+    write_jsonl(pos_path, [{"id": f"p{i}-pos", "text": "p", "source_doc_id": f"p{i}0000", "source_text": "s", "before": [], "passage_span": [0, 1], "padding_doc_ids": []} for i in range(3)])
     write_jsonl(neg_path, [{"id": f"n{i}-neg", "text": "n", "source_doc_id": f"n{i}0000", "source_text": "s"} for i in range(3)])
 
     testdocs.merge_test_documents(pos_path, neg_path, out_path, nb_docs=4, seed=0)
@@ -268,6 +327,7 @@ def test_merge_test_documents(tmp_path):
     assert sorted(d["type"] for d in docs) == ["negative"] * 2 + ["positive"] * 2
     assert len({d["id"] for d in docs}) == 4
     assert all("source_text" not in d and "before" not in d for d in docs)
+    assert all(d["passage_span"] == [0, 1] and d["padding_doc_ids"] == [] for d in docs if d["type"] == "positive")
 
     # A complete file is left untouched by a second (concurrent) job
     before = open(out_path, "rb").read()

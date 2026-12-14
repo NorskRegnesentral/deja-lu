@@ -11,11 +11,13 @@ from test_retrieval import (
     CHARS_PER_TOKEN,
     K_SMALL,
     LENGTH,
+    PASSAGE,
     PASSAGE_OFFSETS,
     SMALL_DOCS,
     UNRELATED,
     WINDOW,
     W,
+    exact_token_span,
     write_corpus,
 )
 
@@ -25,7 +27,6 @@ from deja_lu.comparators import (
     NbSharedFingerprintsComparator,
     cluster_rectangle,
     largest_cluster_weight,
-    loose_ends,
     shared_fingerprints,
     shared_pairs,
 )
@@ -35,15 +36,13 @@ from deja_lu.indexes import FORWARD_DTYPE, ForwardIndex, doc_name_order, encode_
 COMPARATORS = [NbSharedFingerprintsComparator, FingerprintChainComparator]
 
 # Short enough for the 40-token passage (about ten fingerprints) to be a near
-# certain match while documents sharing nothing stay near zero.
-SHORT = 120.0
+# certain match while documents sharing nothing stay near zero: with the default
+# edit rate the model expects about 4 fingerprints for 220 characters (k = 4, w = 6).
+SHORT = 220.0
 # A fragment length the twins (160 tokens, about 45 fingerprints) exceed by a wide
 # margin: the model counts 5.5 characters per word, so 1000 characters would ask for
 # more k-grams than they hold.
 WHOLE = 700.0
-# Without a fingerprint after a chain, its loose end is this far past its strict
-# end: (k + w) average words of 5.5 characters.
-END_SLACK = round((LENGTH + WINDOW) * 5.5)
 
 
 # ------------------------------------------------------------------- kernels
@@ -94,7 +93,9 @@ def test_shared_kernels_on_empty_and_disjoint_inputs():
 
 
 def brute_force_rectangle(pos, offset, t_pos, t_off, min_size):
-    """Connected components over all pairs, as sets of point indices."""
+    """Connected components over all pairs, as sets of point indices: neighbours
+    differ by at most t_off in offset and by at most t_pos in position in one of
+    the two documents (the second document's positions being pos + offset)."""
     n = len(pos)
     parent = list(range(n))
 
@@ -104,7 +105,9 @@ def brute_force_rectangle(pos, offset, t_pos, t_off, min_size):
         return i
 
     for i, j in itertools.combinations(range(n), 2):
-        if abs(pos[i] - pos[j]) <= t_pos and abs(offset[i] - offset[j]) <= t_off:
+        gap1 = abs(pos[i] - pos[j])
+        gap2 = abs((pos[i] + offset[i]) - (pos[j] + offset[j]))
+        if min(gap1, gap2) <= t_pos and abs(offset[i] - offset[j]) <= t_off:
             parent[find(i)] = find(j)
     groups = {}
     for i in range(n):
@@ -116,7 +119,7 @@ def clusters_from_labels(labels):
     return {frozenset(np.flatnonzero(labels == c).tolist()) for c in set(labels.tolist()) - {-1}}
 
 
-@pytest.mark.parametrize("t_pos, t_off, min_size", [(30, 30, 5), (10, 3, 2), (0, 0, 1), (5, 50, 3)])
+@pytest.mark.parametrize("t_pos, t_off, min_size", [(30, 30, 5), (10, 3, 2), (0, 0, 1), (5, 50, 3), (10, 150, 2)])
 @pytest.mark.parametrize("seed", range(3))
 def test_cluster_rectangle_matches_brute_force(seed, t_pos, t_off, min_size):
     rng = np.random.default_rng(seed)
@@ -138,6 +141,31 @@ def test_cluster_rectangle_empty_and_all_noise():
     pos = np.array([0, 100, 200, 300], dtype=np.int64)
     assert cluster_rectangle(pos, pos, 30, 30, 2).tolist() == [-1, -1, -1, -1]
     assert cluster_rectangle(pos, pos, 30, 30, 1).tolist() == [0, 1, 2, 3]
+
+
+def test_cluster_rectangle_tolerates_an_insertion_in_either_document():
+    # Ten matches every 10 characters, then an insertion of 60 characters in one
+    # document, then ten more: the gap across the insertion is 70 in that document
+    # and 10 in the other.  Swapping the documents maps (pos, offset) to
+    # (pos + offset, -offset).
+    pos1 = np.concatenate([np.arange(10) * 10, np.arange(10) * 10 + 160]).astype(np.int64)
+    pos2 = np.concatenate([np.arange(10) * 10, np.arange(10) * 10 + 100]).astype(np.int64)
+    one_cluster = [0] * 20
+    two_clusters = [0] * 10 + [1] * 10
+    for a, b in ((pos1, pos2), (pos2, pos1)):
+        offset = b - a
+        # The gap is measured in the document without the insertion: 10 <= 20.
+        assert cluster_rectangle(a, offset, 20, 65, 2).tolist() == one_cluster
+        # The insertion itself is judged by the offset threshold alone, whatever
+        # the position threshold.
+        assert cluster_rectangle(a, offset, 20, 59, 2).tolist() == two_clusters
+        assert cluster_rectangle(a, offset, 100, 4, 2).tolist() == two_clusters
+    # Matches in reverse order in the two documents: the gap in the second document
+    # is taken in absolute value (here 30 in the first document, -10 in the second).
+    pos = np.array([0, 30], dtype=np.int64)
+    offset = np.array([100, 60], dtype=np.int64)  # second document: 100, 90
+    assert cluster_rectangle(pos, offset, 12, 45, 2).tolist() == [0, 0]
+    assert cluster_rectangle(pos, offset, 12, 35, 2).tolist() == [-1, -1]
 
 
 def test_largest_cluster_weight_counts_each_fingerprint_once_per_cluster():
@@ -196,13 +224,13 @@ def test_constructor_accepts_a_path_and_validates(small_dir):
 
 def test_edit_rate_sets_the_tolerance_of_the_threshold(small):
     default = FingerprintChainComparator(small)
-    assert default.edit_rate == comparators.DEFAULT_EDIT_RATE == 0.05
+    assert default.edit_rate == comparators.DEFAULT_EDIT_RATE == 0.2
     verbatim = FingerprintChainComparator(small, edit_rate=0.0)
-    lenient = FingerprintChainComparator(small, edit_rate=0.2)
+    lenient = FingerprintChainComparator(small, edit_rate=0.4)
     # Fewer tolerated edits: more fingerprints expected, so a higher score threshold.
     assert verbatim.min_score(1000.0) > default.min_score(1000.0) > lenient.min_score(1000.0)
     k, w = LENGTH, WINDOW
-    expected = (1 - 0.2) ** k * (1000.0 / 5.5 - k + 1) * 2 / (w + 1)
+    expected = (1 - 0.4) ** k * (1000.0 / 5.5 - k + 1) * 2 / (w + 1)
     assert lenient._expected_fingerprints(1000.0) == pytest.approx(expected)
     assert verbatim._expected_fingerprints(1000.0) == pytest.approx((1000.0 / 5.5 - k + 1) * 2 / (w + 1))
     # The same raw score is less of a match under a stricter tolerance.
@@ -310,15 +338,17 @@ STEP = 10  # characters between consecutive fingerprints of "block"
 
 
 def positions_index(path):
-    """Four documents over the same 20 fingerprints, differing only in positions:
+    """Five documents over the same 20 fingerprints, differing only in positions:
     ``block`` holds them every 10 characters from 0, ``shifted`` the same from 500,
     ``split`` in two halves 5 000 apart, ``scattered`` 1 000 apart (no two within
-    the default thresholds)."""
+    the default thresholds), ``inserted`` as ``block`` with 60 characters inserted
+    after the tenth (a gap of 70 there against 10 in ``block``)."""
     layouts = {
         "block": np.arange(N_FP) * STEP,
         "shifted": np.arange(N_FP) * STEP + 500,
         "split": np.concatenate([np.arange(10) * STEP, np.arange(10) * STEP + 5000]),
         "scattered": np.arange(N_FP) * 1000,
+        "inserted": np.concatenate([np.arange(10) * STEP, np.arange(10) * STEP + 160]),
     }
     # ForwardIndex.save wants the documents in doc id order (by name hash).
     encoded = encode_doc_names(list(layouts))
@@ -366,6 +396,21 @@ def test_chain_ignores_scattered_matches_but_not_shifted_ones(positions):
     assert FingerprintChainComparator(positions, min_cluster_size=10).raw_score("block", "split") == 10
 
 
+def test_chain_tolerates_an_insertion_in_either_document(positions):
+    # With a position threshold below the 70-character gap of "inserted", the gap
+    # is measured in "block" (10) whichever document comes first; the insertion
+    # (60 characters) is judged by the offset threshold alone.
+    tight = FingerprintChainComparator(positions, position_threshold=20, offset_threshold=65)
+    assert tight.raw_score("block", "inserted") == tight.raw_score("inserted", "block") == N_FP
+    strict = FingerprintChainComparator(positions, position_threshold=20, offset_threshold=59)
+    assert strict.raw_score("block", "inserted") == strict.raw_score("inserted", "block") == 10
+    # Spans: one chain covering all 20 fingerprints on both sides, either way round.
+    (c,) = tight.chains("inserted", "block", SHORT)
+    assert (c["start1"], c["end1"], c["start2"], c["end2"]) == (0, 251, 0, 191)
+    (c,) = tight.chains("block", "inserted", SHORT)
+    assert (c["start1"], c["end1"], c["start2"], c["end2"]) == (0, 191, 0, 251)
+
+
 # ------------------------------------------------------------------- chains
 
 
@@ -399,38 +444,22 @@ def test_min_score_inverts_the_probability(small):
         comp.min_score(SHORT, 1.0)
 
 
-def test_loose_ends_are_the_next_fingerprint_or_a_slack_past_the_strict_end():
-    slack = 55  # (k + w) average words for k = 4, w = 6
-    positions = np.array([0, 30, 60, 1000, 2000], dtype=np.int64)
-    last = np.array([0, 60, 1000, 2000, 500], dtype=np.int64)
-    assert loose_ends(last, positions, slack).tolist() == [30, 1000, 2000, 2056, 1000]
-    assert loose_ends(np.array([7]), np.empty(0, np.int64), slack).tolist() == [63]
-    assert len(loose_ends(np.empty(0, np.int64), positions, slack)) == 0
-    assert np.all(loose_ends(last, positions, slack) >= last + 1)  # never before the strict end
-
-
 def test_chains_report_spans_in_both_documents(positions):
     chain = FingerprintChainComparator(positions)
-    assert chain._loose_end_slack == END_SLACK
     last = (N_FP - 1) * STEP
     # block vs shifted: one chain covering everything, offset by 500 in the second;
-    # neither document has a fingerprint after the chain, so the loose ends fall
-    # back to the slack.
+    # a span runs from the first matched position to the last one, plus one.
     (c,) = chain.chains("block", "shifted", SHORT)
-    assert (c["start1"], c["strict_end1"], c["loose_end1"]) == (0, last + 1, last + 1 + END_SLACK)
-    assert (c["start2"], c["strict_end2"], c["loose_end2"]) == (500, 500 + last + 1, 500 + last + 1 + END_SLACK)
-    assert c["n_fingerprints"] == N_FP and c["weight"] == N_FP
-    # block vs split: two chains of ten, in position order of block.  The first
-    # ends loosely at the next fingerprint: 10 characters on in block, but 5 000
-    # characters away in split.
+    assert (c["start1"], c["end1"]) == (0, last + 1)
+    assert (c["start2"], c["end2"]) == (500, 500 + last + 1)
+    assert c["n_fingerprints"] == N_FP and c["score"] == N_FP
+    # block vs split: two chains of ten, in position order of block.
     chains = chain.chains("block", "split", 60.0)
     assert len(chains) == 2
     assert chains["start1"].tolist() == [0, 10 * STEP]
-    assert chains["strict_end1"].tolist() == [9 * STEP + 1, last + 1]
-    assert chains["loose_end1"].tolist() == [10 * STEP, last + 1 + END_SLACK]
+    assert chains["end1"].tolist() == [9 * STEP + 1, last + 1]
     assert chains["start2"].tolist() == [0, 5000]
-    assert chains["strict_end2"].tolist() == [9 * STEP + 1, 5000 + 9 * STEP + 1]
-    assert chains["loose_end2"].tolist() == [5000, 5000 + 9 * STEP + 1 + END_SLACK]
+    assert chains["end2"].tolist() == [9 * STEP + 1, 5000 + 9 * STEP + 1]
     assert chains["n_fingerprints"].tolist() == [10, 10]
     # Too short a fragment for either half at 1000 characters; nothing for scattered matches.
     assert len(chain.chains("block", "split", 1000.0)) == 0
@@ -458,18 +487,41 @@ def test_chains_on_the_small_corpus(small):
         chains = chain.chains(a, b, SHORT)
         assert len(chains) == 1, (a, b)
         (c,) = chains
-        assert PASSAGE_OFFSETS[a] * c_ <= c["start1"] < c["strict_end1"] <= (PASSAGE_OFFSETS[a] + 40) * c_
-        assert PASSAGE_OFFSETS[b] * c_ <= c["start2"] < c["strict_end2"] <= (PASSAGE_OFFSETS[b] + 40) * c_
-        assert c["strict_end1"] <= c["loose_end1"] and c["strict_end2"] <= c["loose_end2"]
+        assert PASSAGE_OFFSETS[a] * c_ <= c["start1"] < c["end1"] <= (PASSAGE_OFFSETS[a] + 40) * c_
+        assert PASSAGE_OFFSETS[b] * c_ <= c["start2"] < c["end2"] <= (PASSAGE_OFFSETS[b] + 40) * c_
         assert c["start1"] % c_ == 0 and c["start2"] % c_ == 0  # starts fall on token boundaries
     # Twins: one chain spanning (almost) the whole document.
     (c,) = chain.chains("orig", "twin", WHOLE)
     assert c["start1"] == c["start2"] < WINDOW * c_
-    assert c["strict_end1"] == c["strict_end2"] > (len(docs["orig"]) - LENGTH - WINDOW) * c_
-    assert c["loose_end1"] == c["loose_end2"] == c["strict_end1"] + END_SLACK  # no fingerprint after it
+    assert c["end1"] == c["end2"] > (len(docs["orig"]) - LENGTH - WINDOW) * c_
     # pair-b copies tokens 100:130 of pair-a at offset 50.
     (c,) = chain.chains("pair-b", "pair-a", SHORT)
-    assert 50 * c_ <= c["start1"] < c["strict_end1"] <= 80 * c_ and c["strict_end1"] <= c["loose_end1"]
-    assert 100 * c_ <= c["start2"] < c["strict_end2"] <= 130 * c_ and c["strict_end2"] <= c["loose_end2"]
+    assert 50 * c_ <= c["start1"] < c["end1"] <= 80 * c_
+    assert 100 * c_ <= c["start2"] < c["end2"] <= 130 * c_
     for name in UNRELATED:
         assert len(chain.chains("orig", name, SHORT)) == 0
+
+
+def test_chains_with_exact_bounds_settle_the_spans_against_the_texts(small):
+    chain = FingerprintChainComparator(small)
+    docs = dict(SMALL_DOCS)
+    for a, b in itertools.combinations(sorted(PASSAGE_OFFSETS), 2):
+        if {a, b} == {"orig", "twin"}:
+            continue
+        (recorded,) = chain.chains(a, b, SHORT)
+        (c,) = chain.chains(a, b, SHORT, exact_bounds=True)
+        expected = exact_token_span(docs[a], docs[b], PASSAGE_OFFSETS[a], PASSAGE_OFFSETS[b], 40)
+        assert (c["start1"], c["end1"], c["start2"], c["end2"]) == expected, (a, b)
+        assert (c["score"], c["n_fingerprints"]) == (recorded["score"], recorded["n_fingerprints"])
+        assert c["start1"] <= recorded["start1"] and c["end1"] >= recorded["end1"]
+        # The settled spans cut the same words out of both documents, the passage among them.
+        text_a, text_b = " ".join(docs[a]), " ".join(docs[b])
+        assert text_a[c["start1"] : c["end1"]] == text_b[c["start2"] : c["end2"]]
+        assert " ".join(PASSAGE) in text_a[c["start1"] : c["end1"]]
+    # The twins: the whole document.
+    (c,) = chain.chains("orig", "twin", WHOLE, exact_bounds=True)
+    assert (c["start1"], c["end1"], c["start2"], c["end2"]) == (0, len(" ".join(docs["orig"])), 0, len(" ".join(docs["twin"])))
+    # chains_many agrees, document by document; chains without exact bounds are unchanged.
+    many = chain.chains_many("orig", ["quote-a", "solo-1", "twin"], SHORT, exact_bounds=True)
+    assert [m.tolist() for m in many] == [chain.chains("orig", n, SHORT, exact_bounds=True).tolist() for n in ("quote-a", "solo-1", "twin")]
+    assert len(many[1]) == 0

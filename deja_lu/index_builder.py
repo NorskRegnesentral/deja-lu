@@ -13,7 +13,9 @@ compact index, which cannot be merged further).
    fingerprint gives the hash table, and since the entries of a fingerprint come
    out in doc id order, its document frequency and posting head as well.  Doc ids
    are the ranks of the document names in hash order (``indexes.doc_name_order``):
-   pseudo-random, and a function of the names alone.
+   pseudo-random, and a function of the names alone.  The shard also records where
+   every document's JSONL line is in the corpus file (byte offset and length in the
+   decompressed file), so that the text can be read back later.
 
 2. **Merge** (``Merger.merge``).  Several partial indexes become one.  Merged doc
    ids are again the ranks of all the names in hash order, which keeps every
@@ -60,7 +62,7 @@ from typing import Any, Dict, Iterator, List, Optional, Sequence, Tuple, Union
 import numpy as np
 import psutil
 
-from . import indexes, utils, winnower
+from . import indexes, seekable, utils, winnower
 from .indexes import MAX_POSITION, NO_FP, ForwardIndex
 
 PARTIAL_SUBDIR = "partial"  # where build_index / merge_indexes keep the partial index they finalise
@@ -299,7 +301,9 @@ class Indexer:
 
         Args:
             corpus_file: Path to the corpus (.jsonl, .jsonl.gz, or .jsonl.zst): one
-                JSON object per line with a unique "id" and a "text".
+                JSON object per line with a unique "id" and a "text".  A compressed
+                file must be in its seekable layout (``seekable.make_seekable``), so
+                that the documents can be read back from the index.
             output_dir: Directory where the shard directories are created.
             stop_after: If set, stop after this many documents.
             min_length, max_length: If set, only index documents with that many
@@ -310,12 +314,15 @@ class Indexer:
         if stop_after is not None and stop_after < 0:
             raise ValueError("stop_after must be nonnegative")
 
-        if corpus_file.endswith((".jsonl", ".jsonl.gz")):
-            stream = utils.stream_jsonl(corpus_file, min_length=min_length, max_length=max_length)
-        elif corpus_file.endswith(".jsonl.zst"):
-            stream = utils.stream_json_zst(corpus_file, min_length=min_length, max_length=max_length)
-        else:
+        if not corpus_file.endswith((".jsonl", ".jsonl.gz", ".jsonl.zst")):
             raise ValueError("Unsupported file format. Please provide a .jsonl, .jsonl.gz, or .jsonl.zst file.")
+        if seekable.seekable_format(corpus_file) is None:
+            raise ValueError(
+                f"{corpus_file} is not in a seekable layout, so its documents could not be read back from the "
+                f"index (see deja_lu.seekable).  Convert it first, in place and verified, with\n"
+                f"  python -m deja_lu.seekable {corpus_file}\n"
+                f"or, for whole directories on the cluster, bash olivia/seekable.sh <directory>..."
+            )
         print("Indexing documents from", corpus_file)
 
         if os.path.exists(output_dir) and not os.path.isdir(output_dir):
@@ -326,19 +333,30 @@ class Indexer:
 
         meta = self.winnower.to_metadata()
         shard_dirs: List[str] = []
-        buffer = ShardBuffer(meta, self.k)
+        buffer = ShardBuffer(meta, self.k, corpus_file)
 
         def flush():
             path = os.path.join(output_dir, f"shard-{len(shard_dirs):06d}")
             buffer.save(path)
             shard_dirs.append(path)
 
-        batch_results = self._get_batched_fingerprints(stream, stop_after)
+        # The locations of the documents' lines in the corpus file stay in the parent
+        # (the workers only get the texts) until their fingerprints come back.
+        locations: Dict[str, Tuple[int, int]] = {}
+
+        def stream():
+            with closing(utils.stream_jsonl(corpus_file, min_length=min_length, max_length=max_length, with_locations=True)) as reader:
+                for doc in reader:
+                    locations[doc["id"]] = doc.pop(utils.LOCATION_KEY)
+                    yield doc
+
+        docs = stream()
+        batch_results = self._get_batched_fingerprints(docs, stop_after)
         total_count = 0
-        with closing(stream), closing(batch_results):
+        with closing(docs), closing(batch_results):
             for batch_result in batch_results:
                 for doc_id, (fps, positions) in batch_result.items():
-                    if not buffer.add_fingerprints(doc_id, fps, positions):
+                    if not buffer.add_fingerprints(doc_id, fps, positions, locations.pop(doc_id, None)):
                         print(f"Skipping duplicate document id {doc_id!r}", flush=True)
                         continue
                     total_count += 1
@@ -348,7 +366,7 @@ class Indexer:
 
                     if buffer.size >= self.max_entries:
                         flush()
-                        buffer = ShardBuffer(meta, self.k)
+                        buffer = ShardBuffer(meta, self.k, corpus_file)
 
         if buffer.doc_count > 0:
             flush()
@@ -392,35 +410,47 @@ class ShardBuffer:
 
     _DTYPE = np.dtype([("fp", np.uint64), ("doc", np.uint32), ("pos", np.uint32)])
     _CHUNK = 10_000_000  # grow in 10 M-entry (~160 MB) steps
+    _DOC_CHUNK = 1_000_000  # grow the per-document locations in 1 M-document (16 MB) steps
     # Peak heap bytes per buffered entry, reached in save(): the entry, its copy in
     # doc id order, the sort index, the sorted hashes and doc ids, the fingerprint
     # ids and the packed entries, plus the transient copy made when the buffer grows.
     PEAK_BYTES_PER_ENTRY = 96
 
-    def __init__(self, meta: Dict[str, Any], k: int = 16):
-        """``k`` is the head length."""
+    def __init__(self, meta: Dict[str, Any], k: int = 16, corpus_file: Optional[str] = None):
+        """``k`` is the head length; ``corpus_file`` the file the documents come from,
+        needed to record their locations (see :meth:`add_fingerprints`)."""
         if k < 1:
             raise ValueError("the head length k must be at least 1")
         self.meta = winnower.Winnower.from_metadata(meta).to_metadata()
         self.k = k
+        self.corpus_file = corpus_file
         self.doc_id_map: Dict[str, int] = {}
         self.to_external: List[str] = []
+        self.locations: np.ndarray = np.empty(self._DOC_CHUNK, dtype=indexes.LOCATION_DTYPE)
         self.entries: np.ndarray = np.empty(self._CHUNK, dtype=self._DTYPE)
         self.size: int = 0  # number of valid entries
 
-    def add_fingerprints(self, doc_id: str, fps: np.ndarray, positions: np.ndarray) -> bool:
+    def add_fingerprints(
+        self, doc_id: str, fps: np.ndarray, positions: np.ndarray, location: Optional[Tuple[int, int]] = None
+    ) -> bool:
         """Append the fingerprints of a document, as the parallel arrays
         ``(fps, positions)`` of ``Winnower.get_winnowed_fingerprints``, in position
-        order.  A document id already in the buffer is skipped (returns False); one
-        that cannot be stored (see ``indexes.encode_doc_name``) raises ``ValueError``.
-        Fingerprints at character offsets beyond ``MAX_POSITION`` are dropped with a
-        warning."""
+        order, and record the ``(byte offset, byte length)`` ``location`` of its
+        JSONL line in ``corpus_file`` (unknown when None).  A document id already in
+        the buffer is skipped (returns False); one that cannot be stored (see
+        ``indexes.encode_doc_name``) raises ``ValueError``.  Fingerprints at character
+        offsets beyond ``MAX_POSITION`` are dropped with a warning."""
         indexes.encode_doc_name(doc_id)
+        if location is not None and self.corpus_file is None:
+            raise ValueError("a document location needs the buffer's corpus_file")
         if doc_id in self.doc_id_map:
             return False
         int_id = len(self.to_external)
         self.doc_id_map[doc_id] = int_id
         self.to_external.append(doc_id)
+        if int_id >= len(self.locations):
+            self.locations = np.concatenate([self.locations, np.empty(self._DOC_CHUNK, dtype=indexes.LOCATION_DTYPE)])
+        self.locations[int_id] = indexes.NO_LOCATION if location is None else (0, *location)
 
         if len(positions) and positions[-1] > MAX_POSITION:
             n_kept = int(np.searchsorted(positions, MAX_POSITION, side="right"))
@@ -462,6 +492,8 @@ class ShardBuffer:
         perm = np.empty(n_docs, dtype=np.uint32)
         perm[order] = np.arange(n_docs, dtype=np.uint32)
         doc_names = names[order]
+        doc_locations = self.locations[:n_docs][order]
+        corpus_files = [self.corpus_file] if self.corpus_file is not None else []
         docs = perm[self.entries["doc"][: self.size]]
         view = self.entries[: self.size][np.argsort(docs, kind="stable")]
         view["doc"] = np.sort(docs)
@@ -492,7 +524,10 @@ class ShardBuffer:
         df = np.bincount(pair_fps.astype(np.int64), minlength=len(fingerprints))
         heads = pair_docs[_rank_in_group(pair_fps) < self.k].astype(indexes.DOC_ID_DTYPE)
 
-        ForwardIndex.save(index_dir, self.meta, doc_names, fingerprints, forward_bounds, forward_entries, df, heads, self.k)
+        ForwardIndex.save(
+            index_dir, self.meta, doc_names, fingerprints, forward_bounds, forward_entries, df, heads, self.k,
+            doc_locations=doc_locations, corpus_files=corpus_files,
+        )
         print("Done.")
 
 
@@ -564,7 +599,7 @@ class Merger:
 
         # Doc ids and names.  The per-input tables local doc id -> merged doc id are
         # the doc counterpart of the fingerprint translation tables of pass 2.
-        doc_maps = _merge_doc_names(index_dirs, output_dir)
+        doc_maps, corpus_files = _merge_doc_infos(index_dirs, output_dir)
         n_docs = sum(len(m) for m in doc_maps)
         doc_map_paths = [os.path.join(parts_dir, f"docs-{s:05d}.npy") for s in range(len(index_dirs))]
         for path, doc_map in zip(doc_map_paths, doc_maps):
@@ -626,7 +661,7 @@ class Merger:
 
         _write_head_blocks(output_dir, k)
         shutil.rmtree(parts_dir)
-        indexes.write_meta(output_dir, meta, k, min_df=1)
+        indexes.write_meta(output_dir, meta, k, min_df=1, corpus_files=corpus_files)
         print(f"Merged index: {n_docs:,} documents, {n_fps:,} fingerprints, {total_forward:,} forward entries. Done.")
 
     def _run(self, fn, tasks: list, unit: str) -> list:
@@ -691,13 +726,36 @@ def _common_meta(index_dirs: List[str]) -> Tuple[Dict[str, Any], int]:
     return meta, k
 
 
-def _merge_doc_names(index_dirs: List[str], output_dir: str) -> List[np.ndarray]:
-    """Write the document names of the merged index, in merged doc id order (the
-    rank of every name among all inputs' names in hash order), and return, per
-    input, the increasing array ``local doc id -> merged doc id``."""
-    inputs = [np.asarray(np.load(os.path.join(d, indexes.DOC_NAMES_FILE), mmap_mode="r")) for d in index_dirs]
-    width = max(a.dtype.itemsize for a in inputs)
-    names = np.concatenate([a.astype(f"S{width}") for a in inputs])
+def _merge_doc_infos(index_dirs: List[str], output_dir: str) -> Tuple[List[np.ndarray], List[str]]:
+    """Write the document names and locations of the merged index, in merged doc id
+    order (the rank of every name among all inputs' names in hash order), and
+    return, per input, the increasing array ``local doc id -> merged doc id``, and
+    the merged list of corpus files (the inputs' lists, deduplicated), which the
+    locations' ``file`` fields are renumbered to."""
+    for index_dir in index_dirs:
+        if not os.path.isfile(os.path.join(index_dir, indexes.DOC_INFOS_FILE)):
+            raise ValueError(f"{index_dir} has no {indexes.DOC_INFOS_FILE}: an index of an older format; rebuild it")
+    inputs = [np.load(os.path.join(d, indexes.DOC_INFOS_FILE), mmap_mode="r") for d in index_dirs]
+    file_codes: Dict[str, int] = {}  # merged corpus file list, in order of first appearance
+    locations = []
+    for index_dir, infos in zip(index_dirs, inputs):
+        local_files = indexes.read_corpus_files(index_dir)
+        files = np.asarray(infos["file"])
+        if np.any((files != indexes.NO_FILE) & (files >= len(local_files))):
+            raise ValueError(f"{index_dir}: document locations refer to a corpus file beyond the {len(local_files)} listed")
+        # Local file codes to merged ones; NO_FILE (clipped to the extra last slot) stays NO_FILE.
+        renumber = np.array([file_codes.setdefault(f, len(file_codes)) for f in local_files] + [indexes.NO_FILE], dtype=np.uint32)
+        loc = np.empty(len(infos), dtype=indexes.LOCATION_DTYPE)
+        loc["file"] = renumber[np.minimum(files, len(local_files))]
+        loc["offset"] = infos["offset"]
+        loc["length"] = infos["length"]
+        locations.append(loc)
+    corpus_files = list(file_codes)
+    counts = [len(a) for a in inputs]
+    width = max(a.dtype["name"].itemsize for a in inputs)
+    names = np.concatenate([np.asarray(a["name"]).astype(f"S{width}") for a in inputs])
+    locations = np.concatenate(locations)
+    del inputs
     order = indexes.doc_name_order(names)
     merged = np.empty(len(names), dtype=indexes.DOC_ID_DTYPE)
     merged[order] = np.arange(len(names), dtype=indexes.DOC_ID_DTYPE)
@@ -705,10 +763,10 @@ def _merge_doc_names(index_dirs: List[str], output_dir: str) -> List[np.ndarray]
     repeated = int(np.count_nonzero(names[1:] == names[:-1]))
     if repeated:
         print(f"Warning: {repeated:,} document names occur in several inputs", flush=True)
-    indexes.write_doc_names(output_dir, names)
+    indexes.write_doc_infos(output_dir, names, locations[order], len(corpus_files))
     print(f"Merged document table: {len(names):,} documents.")
-    starts = np.concatenate(([0], np.cumsum([len(a) for a in inputs]))).tolist()
-    return [merged[a:b] for a, b in zip(starts, starts[1:])]
+    starts = np.concatenate(([0], np.cumsum(counts))).tolist()
+    return [merged[a:b] for a, b in zip(starts, starts[1:])], corpus_files
 
 
 _INDEXES: Dict[str, ForwardIndex] = {}  # indexes opened by this worker process
@@ -872,7 +930,8 @@ class Finaliser:
         os.makedirs(output_dir, exist_ok=True)
         parts_dir = os.path.join(output_dir, "_parts")
         os.makedirs(parts_dir, exist_ok=True)
-        shutil.copyfile(os.path.join(partial_dir, indexes.DOC_NAMES_FILE), os.path.join(output_dir, indexes.DOC_NAMES_FILE))
+        shutil.copyfile(os.path.join(partial_dir, indexes.DOC_INFOS_FILE), os.path.join(output_dir, indexes.DOC_INFOS_FILE))
+        corpus_files = indexes.read_corpus_files(partial_dir)
         n_fps = _npy_length(os.path.join(partial_dir, indexes.FINGERPRINTS_FILE))
         n_docs = _npy_length(os.path.join(partial_dir, indexes.FORWARD_BOUNDS_FILE)) - 1
         n_entries = _npy_length(os.path.join(partial_dir, indexes.FORWARD_ENTRIES_FILE))
@@ -927,7 +986,7 @@ class Finaliser:
 
         _write_head_blocks(output_dir, k)
         shutil.rmtree(parts_dir)
-        indexes.write_meta(output_dir, meta, k, min_df=2)
+        indexes.write_meta(output_dir, meta, k, min_df=2, corpus_files=corpus_files)
         print(
             f"Final index: {n_docs:,} documents, {n_kept:,} of {n_fps:,} fingerprints kept "
             f"(the rest are singletons), {total_entries:,} of {n_entries:,} forward entries. Done."

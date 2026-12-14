@@ -11,16 +11,18 @@ import pytest
 from deja_lu import winnower
 from deja_lu.indexes import (
     DOC_ID_DTYPE,
-    DOC_NAMES_FILE,
+    DOC_INFOS_FILE,
     FINGERPRINT_BLOCK,
     FINGERPRINT_BLOCKS_FILE,
     FINGERPRINTS_FILE,
     FORWARD_DTYPE,
     HEAD_BLOCK,
+    LOCATION_DTYPE,
     MAX_DOC_NAME_BYTES,
     MAX_FP_ID,
     MAX_POSITION,
     META_FILE,
+    NO_FILE,
     ForwardIndex,
     doc_name_hashes,
     doc_name_order,
@@ -174,8 +176,41 @@ def test_doc_names(index):
     for absent in ("doc-z", "", "doc-a\x00", "x" * (MAX_DOC_NAME_BYTES + 1)):
         with pytest.raises(KeyError):
             index.doc_id(absent)
-    names = np.load(os.path.join(index.index_dir, DOC_NAMES_FILE))
-    assert names.dtype == np.dtype("S5") and names.tolist() == [n.encode() for n in NAMES]
+    infos = np.load(os.path.join(index.index_dir, DOC_INFOS_FILE))
+    assert infos.dtype["name"] == np.dtype("S5") and infos["name"].tolist() == [n.encode() for n in NAMES]
+    # Saved without locations: the documents' corpus locations are unknown.
+    assert infos["file"].tolist() == [NO_FILE] * 3
+    assert index.corpus_files == []
+    assert [index.doc_location(i) for i in range(3)] == [None] * 3
+    assert index.doc_locations([2, 0])["file"].tolist() == [NO_FILE] * 2
+    with pytest.raises(ValueError, match="did not record"):
+        index.retrieve_doc(NAMES[0])
+    with pytest.raises(KeyError):
+        index.retrieve_doc("doc-z")
+
+
+def test_doc_locations(tmp_path):
+    corpus = tmp_path / "corpus.jsonl"
+    lines = [json.dumps({"id": name, "text": f"text of {name}"}).encode() for name in NAMES]
+    corpus.write_bytes(b"\n".join(lines) + b"\n")
+    offsets = np.cumsum([0] + [len(l) + 1 for l in lines[:-1]])
+    locations = np.array(list(zip([0, 0, NO_FILE], offsets, [len(l) for l in lines])), dtype=LOCATION_DTYPE)
+    ForwardIndex.save(str(tmp_path / "index"), **_arrays(), doc_locations=locations, corpus_files=[str(corpus)])
+    with ForwardIndex(str(tmp_path / "index")) as index:
+        assert index.corpus_files == [str(corpus)]
+        assert index.doc_location(1) == (str(corpus), int(offsets[1]), len(lines[1]))
+        assert index.doc_location(2) is None
+        assert index.doc_locations([1, 0]).tolist() == locations[[1, 0]].tolist()
+        assert index.retrieve_doc(NAMES[1]) == {"id": NAMES[1], "text": f"text of {NAMES[1]}"}
+        assert index.retrieve_docs(NAMES[1::-1]) == [{"id": n, "text": f"text of {n}"} for n in NAMES[1::-1]]
+        assert index.retrieve_docs_by_id([index.doc_id(n) for n in NAMES[1::-1]]) == index.retrieve_docs(NAMES[1::-1])
+        assert index.retrieve_docs([]) == []
+        with pytest.raises(ValueError, match="did not record"):
+            index.retrieve_docs(NAMES)
+    with pytest.raises(ValueError, match="beyond"):
+        ForwardIndex.save(str(tmp_path / "bad"), **_arrays(), doc_locations=locations, corpus_files=[])
+    with pytest.raises(ValueError, match="one record per document"):
+        ForwardIndex.save(str(tmp_path / "bad"), **_arrays(), doc_locations=locations[:2], corpus_files=[str(corpus)])
 
 
 def test_save_rejects_names_out_of_id_order(tmp_path):

@@ -7,37 +7,24 @@ al. (2003) and includes optimizations using numba for JIT compilation and NumPy 
 efficient array operations.
 """
 
-import re
-import unicodedata
 from typing import Dict, List, Tuple
 
 import numpy as np
 from numba import njit
+
+from .utils import WORD, normalize_token  # noqa: F401  (re-exported: the tokenisation of the fingerprints)
 
 HASH_METHOD = "polynomial64-fmix64"
 # What the position of a fingerprint is: the character offset, in the original
 # document string, of the first token of its k-gram.  Recorded in the index
 # metadata so that an index built when positions were token indices is refused.
 POSITIONS = "char"
-# How documents are tokenised (see Winnower.tokenize_with_offsets).  Recorded in
-# the index metadata, like HASH_METHOD, so that an index built with another
-# tokenisation (whose fingerprints are incomparable) is refused.
+# How documents are tokenised (see Winnower.tokenize_with_offsets, and utils.WORD
+# / utils.normalize_token, which define the words and their canonical form).
+# Recorded in the index metadata, like HASH_METHOD, so that an index built with
+# another tokenisation (whose fingerprints are incomparable) is refused.
 TOKENIZATION = "words-nfkc-casefold"
 ROLLING_BASE64 = 0x9E3779B185EBCA87
-
-# A word: a run of word characters, possibly joined by apostrophes or hyphens
-# (it's, e-post, Nord-Norge).  Any other character separates words, so that text
-# whose whitespace was lost at a block boundary ("end.Next") is still split.
-# Combining marks are word characters here, which ``\w`` does not grant them: a
-# decomposed accent (``e`` + U+0301) must stay in its word for NFKC to recompose it.
-_COMBINING = "\u0300-\u036f\u1ab0-\u1aff\u1dc0-\u1dff\u20d0-\u20ff\ufe20-\ufe2f"
-_WORD = re.compile(rf"[\w{_COMBINING}]+(?:['’\-][\w{_COMBINING}]+)*")
-
-
-def normalize_token(token: str) -> str:
-    """The canonical form of a token: NFKC-normalised, casefolded, with the
-    typographic apostrophe folded into the ASCII one."""
-    return unicodedata.normalize("NFKC", token).casefold().replace("’", "'")
 
 
 class Winnower:
@@ -178,7 +165,7 @@ class Winnower:
         """
         tokens: List[str] = []
         starts: List[int] = []
-        for match in _WORD.finditer(document):
+        for match in WORD.finditer(document):
             tokens.append(normalize_token(match.group()))
             starts.append(match.start())
         return tokens, np.array(starts, dtype=np.int64)

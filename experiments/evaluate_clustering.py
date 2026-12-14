@@ -6,21 +6,24 @@ Every test document derives from a ``source_doc_id`` of the corpus: a *positive*
 holds a lightly edited passage of its source, padded with out-of-corpus text; a
 *negative* is a thorough paraphrase of its source, which shares no passage with it.
 The expected outcome is thus known for every ``(test document, source)`` pair, and so
-is the span of the shared passage in a positive (from the lengths of its padding).
+is the span of the shared passage in a positive (its ``passage_span`` field, recorded
+by the generator; a file without it is refused, see :func:`passage_span`).
 
 Two levels are evaluated, with the parameters of a clustering run
 (:class:`deja_lu.clustering.ClusteringParams`):
 
 1. **Pairs** (:func:`evaluate_pairs`): the chain comparator alone.  Each test
-   document is compared with its source; the score is the weight of their heaviest
+   document is compared with its source; the score is that of their heaviest
    chain (0 without any) and the pair is *detected* when the score reaches the
    threshold of the run (``min_fragment_length``, ``min_probability``, ``edit_rate``).
    Metrics: recall on the positives, false-positive rate on the negatives, the AUC
    of the score, the recall at zero false positives (positives scoring above every
    negative), score quantiles per class, and for the detected positives the
-   localisation of the heaviest chain against the true span: start error, strict-end
-   undershoot, loose-end overshoot and the intersection over union of the
-   ``[start, strict_end)`` and ``[start, loose_end)`` spans.
+   localisation of the heaviest chain against the true span: start error and end
+   undershoot of the recorded span (first to last matched k-gram), start and end
+   errors of the exact span settled against the texts (``utils.exact_bounds``;
+   skipped when the index did not record the document locations), and the
+   intersection over union of both spans with the truth.
 2. **Clustering** (:func:`evaluate_clustering`): the whole edge extraction
    (:func:`deja_lu.clustering.cluster_docs`) on the test documents and their
    sources (a test document links to its source whichever of the two has the
@@ -58,7 +61,7 @@ from scipy.stats import rankdata
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from deja_lu import utils  # noqa: E402
-from deja_lu.clustering import ClusteringParams, candidate_votes, cluster_docs  # noqa: E402
+from deja_lu.clustering import EDGE_FIELDS, ClusteringParams, candidate_votes, cluster_docs  # noqa: E402
 from deja_lu.comparators import FingerprintChainComparator  # noqa: E402
 from deja_lu.indexes import ForwardIndex  # noqa: E402
 
@@ -87,11 +90,23 @@ class TestDoc:
 
 def passage_span(doc: dict) -> Tuple[int, int]:
     """The character span ``[start, end)`` of the edited passage inside the text of a
-    positive test document, from its padding (``before`` / ``after`` passages, joined
-    to the passage with single spaces; see ``testdocs.PositiveGenerator.pad``)."""
-    start = sum(len(p["added"]) + 1 for p in doc.get("before", []))
-    end = len(doc["text"]) - sum(len(p["added"]) + 1 for p in doc.get("after", []))
-    return start, end
+    positive test document: its ``passage_span`` field, or, for files generated
+    before that field existed, the span computed from the padding passages
+    (``before`` / ``after``, joined to the passage with single spaces; see
+    ``testdocs.PositiveGenerator.pad``).  Raises ``ValueError`` when neither is
+    there: without the span the whole text would pass for the passage, and the
+    localisation and the edges counted as hits would be meaningless."""
+    if doc.get("passage_span") is not None:
+        start, end = doc["passage_span"]
+        return int(start), int(end)
+    if doc.get("before") is not None and doc.get("after") is not None:
+        start = sum(len(p["added"]) + 1 for p in doc["before"])
+        end = len(doc["text"]) - sum(len(p["added"]) + 1 for p in doc["after"])
+        return start, end
+    raise ValueError(
+        f"positive test document {doc.get('id')!r} has no 'passage_span' (nor 'before'/'after' padding): "
+        "regenerate the test documents with experiments/testdocs.py, which records the span of the passage"
+    )
 
 
 def load_test_docs(path: str, index: ForwardIndex) -> Tuple[List[TestDoc], Dict[str, int]]:
@@ -159,6 +174,7 @@ def evaluate_pairs(
     comparator = comparator or params.comparator(index)
     prepared = prepared or PreparedCache(index)
     prepared.load([d.doc_id for d in docs] + [d.source_id for d in docs])
+    texts = _texts_of(index, [d.doc_id for d in docs] + [d.source_id for d in docs])
     threshold = comparator.min_score(params.min_fragment_length, params.min_probability)
     records = []
     for doc in docs:
@@ -169,37 +185,59 @@ def evaluate_pairs(
             "n_chains": int(len(chains)), "score": 0.0, "chain": None,
         }
         if len(chains):
-            best = chains[np.argmax(chains["weight"])]
-            record["score"] = float(best["weight"])
-            record["chain"] = {
+            best = chains[np.argmax(chains["score"])]
+            record["score"] = float(best["score"])
+            chain = {
                 "n_fingerprints": int(best["n_fingerprints"]),
-                "start": int(best["start1"]), "strict_end": int(best["strict_end1"]), "loose_end": int(best["loose_end1"]),
-                "source_start": int(best["start2"]), "source_strict_end": int(best["strict_end2"]),
-                "source_loose_end": int(best["loose_end2"]),
+                "start": int(best["start1"]), "end": int(best["end1"]),
+                "source_start": int(best["start2"]), "source_end": int(best["end2"]),
             }
+            if texts is not None:
+                exact = utils.exact_bounds(
+                    texts[doc.doc_id], texts[doc.source_id],
+                    chain["start"], chain["end"], chain["source_start"], chain["source_end"],
+                )
+                chain.update(zip(("exact_start", "exact_end", "source_exact_start", "source_exact_end"), exact))
+            record["chain"] = chain
             if doc.span is not None:
-                record["localisation"] = localisation(record["chain"], doc.span)
+                record["localisation"] = localisation(chain, doc.span)
         record["probability"] = float(comparator._to_probability(record["score"], params.min_fragment_length))
         record["detected"] = bool(record["score"] >= threshold)
         records.append(record)
     return summarise_pairs(records, threshold), records
 
 
+def _texts_of(index: ForwardIndex, doc_ids: Iterable[int]) -> Optional[Dict[int, str]]:
+    """The texts of documents by id, read back from the corpus, or None when the
+    index did not record their locations."""
+    ids = sorted({int(d) for d in doc_ids})
+    try:
+        return {d: doc["text"] for d, doc in zip(ids, index.retrieve_docs_by_id(ids))}
+    except ValueError:
+        return None
+
+
 def localisation(chain: dict, span: Tuple[int, int]) -> Dict[str, float]:
     """How a chain's spans in the test document sit against the true passage span
-    ``[start, end)``: ``start_error`` (chain start minus true start: positive when
-    the chain starts late), ``strict_undershoot`` (true end minus strict end:
-    positive when the strict end stops short, as it should), ``loose_overshoot``
-    (loose end minus true end: positive when the loose end runs past, as it should)
-    and the intersection over union of the strict and loose spans with the truth."""
+    ``[start, end)``: ``start_error`` (recorded start minus true start: positive
+    when the chain starts late, as it should), ``end_undershoot`` (true end minus
+    recorded end: positive when the recorded end stops short, as it should), the
+    intersection over union ``iou`` of the recorded span with the truth, and, when
+    the chain carries exact bounds, ``exact_start_error``, ``exact_end_error``
+    (exact bound minus true bound, zero when settled exactly) and ``exact_iou``."""
     start, end = span
-    return {
+    loc = {
         "start_error": chain["start"] - start,
-        "strict_undershoot": end - chain["strict_end"],
-        "loose_overshoot": chain["loose_end"] - end,
-        "strict_iou": _iou((chain["start"], chain["strict_end"]), span),
-        "loose_iou": _iou((chain["start"], chain["loose_end"]), span),
+        "end_undershoot": end - chain["end"],
+        "iou": _iou((chain["start"], chain["end"]), span),
     }
+    if "exact_start" in chain:
+        loc.update(
+            exact_start_error=chain["exact_start"] - start,
+            exact_end_error=chain["exact_end"] - end,
+            exact_iou=_iou((chain["exact_start"], chain["exact_end"]), span),
+        )
+    return loc
 
 
 def _iou(a: Tuple[int, int], b: Tuple[int, int]) -> float:
@@ -229,22 +267,31 @@ def summarise_pairs(records: Sequence[dict], threshold: float) -> Dict[str, Any]
     located = [r["localisation"] for r in pos if r["detected"] and "localisation" in r]
     summary["localisation"] = _localisation_stats(located)
     if located:
-        summary["localisation"]["strict_span_inside_truth"] = _rate(
-            sum(loc["start_error"] >= 0 and loc["strict_undershoot"] >= 0 for loc in located), len(located)
+        summary["localisation"]["span_inside_truth"] = _rate(
+            sum(loc["start_error"] >= 0 and loc["end_undershoot"] >= 0 for loc in located), len(located)
         )
-        summary["localisation"]["loose_end_past_truth"] = _rate(sum(loc["loose_overshoot"] >= 0 for loc in located), len(located))
+        if all("exact_iou" in loc for loc in located):
+            summary["localisation"]["exact_span_inside_truth"] = _rate(
+                sum(loc["exact_start_error"] >= 0 and loc["exact_end_error"] <= 0 for loc in located), len(located)
+            )
+            summary["localisation"]["exact_span_equals_truth"] = _rate(
+                sum(loc["exact_start_error"] == 0 and loc["exact_end_error"] == 0 for loc in located), len(located)
+            )
     return summary
 
 
-LOCALISATION_KEYS = ("start_error", "strict_undershoot", "loose_overshoot", "strict_iou", "loose_iou")
+LOCALISATION_KEYS = ("start_error", "end_undershoot", "iou", "exact_start_error", "exact_end_error", "exact_iou")
 
 
 def _localisation_stats(located: Sequence[dict]) -> Optional[Dict[str, Any]]:
-    """Median, mean and 5/95 % quantiles of each :func:`localisation` measure."""
+    """Median, mean and 5/95 % quantiles of each :func:`localisation` measure (the
+    exact ones when every record has them)."""
     if not located:
         return None
     stats: Dict[str, Any] = {"n": len(located)}
     for key in LOCALISATION_KEYS:
+        if not all(key in loc for loc in located):
+            continue
         values = np.array([loc[key] for loc in located], dtype=np.float64)
         stats[key] = {
             "median": float(np.median(values)), "mean": float(np.mean(values)),
@@ -289,20 +336,21 @@ def evaluate_clustering(
     doc_ids = np.unique(np.array([d.doc_id for d in docs] + [d.source_id for d in docs], dtype=np.int64))
     edges = cluster_docs(index, comparator, doc_ids, params)
     votes = candidate_votes(index, doc_ids, params)
+    texts = _texts_of(index, doc_ids)
     vote_of_pair = {(int(v["doc"]), int(v["candidate"])): float(v["votes"]) for v in votes}
     by_doc: Dict[int, list] = {}
     for e in edges:
-        by_doc.setdefault(int(e["doc"]), []).append(e)
-        by_doc.setdefault(int(e["other"]), []).append(e)
+        by_doc.setdefault(int(e["doc1"]), []).append(e)
+        by_doc.setdefault(int(e["doc2"]), []).append(e)
 
     records = []
     for doc in docs:
         later, earlier = max(doc.doc_id, doc.source_id), min(doc.doc_id, doc.source_id)
         own = by_doc.get(doc.doc_id, [])
-        to_source = [e for e in own if {int(e["doc"]), int(e["other"])} == {doc.doc_id, doc.source_id}]
+        to_source = [e for e in own if {int(e["doc1"]), int(e["doc2"])} == {doc.doc_id, doc.source_id}]
         if doc.span is not None:  # a positive: the edge must cover the passage
             to_source = [e for e in to_source if _overlaps(_span_in(e, doc.doc_id), doc.span)]
-        others = [e for e in own if doc.source_id not in (int(e["doc"]), int(e["other"]))]
+        others = [e for e in own if doc.source_id not in (int(e["doc1"]), int(e["doc2"]))]
         if doc.span is not None:
             others = [e for e in others if _overlaps(_span_in(e, doc.doc_id), doc.span)]
         if to_source:
@@ -320,32 +368,37 @@ def evaluate_clustering(
             "edges": [_edge_record(index, e) for e in own],
         }
         if to_source:
-            best = max(to_source, key=lambda e: float(e["weight"]))
-            record["weight"] = float(best["weight"])
+            best = max(to_source, key=lambda e: float(e["score"]))
+            record["score"] = float(best["score"])
             if doc.span is not None:
-                span = _span_in(best, doc.doc_id)
-                record["localisation"] = localisation({"start": span[0], "strict_end": span[1], "loose_end": span[2]}, doc.span)
+                chain = dict(zip(("start", "end"), _span_in(best, doc.doc_id)))
+                if texts is not None:
+                    exact = utils.exact_bounds(
+                        texts[int(best["doc1"])], texts[int(best["doc2"])],
+                        *(int(best[f]) for f in ("doc1_start", "doc1_end", "doc2_start", "doc2_end")),
+                    )
+                    side = 0 if int(best["doc1"]) == doc.doc_id else 2
+                    chain["exact_start"], chain["exact_end"] = exact[side], exact[side + 1]
+                record["localisation"] = localisation(chain, doc.span)
         records.append(record)
     return summarise_clustering(records, params), records
 
 
-def _span_in(edge, doc_id: int) -> Tuple[int, int, int]:
-    """``(start, strict_end, loose_end)`` of an edge on the side of ``doc_id``."""
-    side = "doc" if int(edge["doc"]) == doc_id else "other"
-    return int(edge[f"{side}_start"]), int(edge[f"{side}_strict_end"]), int(edge[f"{side}_loose_end"])
+def _span_in(edge, doc_id: int) -> Tuple[int, int]:
+    """``(start, end)`` of an edge on the side of ``doc_id``."""
+    side = "doc1" if int(edge["doc1"]) == doc_id else "doc2"
+    return int(edge[f"{side}_start"]), int(edge[f"{side}_end"])
 
 
-def _overlaps(span: Tuple[int, int, int], truth: Tuple[int, int]) -> bool:
+def _overlaps(span: Tuple[int, int], truth: Tuple[int, int]) -> bool:
     return span[0] < truth[1] and truth[0] < span[1]
 
 
 def _edge_record(index: ForwardIndex, e) -> dict:
-    return {
-        "doc": index.doc_name(int(e["doc"])), "other": index.doc_name(int(e["other"])),
-        "doc_span": [int(e["doc_start"]), int(e["doc_strict_end"]), int(e["doc_loose_end"])],
-        "other_span": [int(e["other_start"]), int(e["other_strict_end"]), int(e["other_loose_end"])],
-        "weight": float(e["weight"]),
-    }
+    record = {"doc1": index.doc_name(int(e["doc1"])), "doc2": index.doc_name(int(e["doc2"]))}
+    record.update({f: int(e[f]) for f in EDGE_FIELDS[2:-1]})
+    record["score"] = float(e["score"])
+    return record
 
 
 def summarise_clustering(records: Sequence[dict], params: ClusteringParams) -> Dict[str, Any]:
@@ -446,10 +499,15 @@ def format_summary(summary: Dict[str, Any]) -> str:
         if loc:
             lines.append(
                 f"  localisation ({loc['n']} detected positives): start error {loc['start_error']['median']:+.0f}, "
-                f"strict undershoot {loc['strict_undershoot']['median']:+.0f}, loose overshoot {loc['loose_overshoot']['median']:+.0f} "
-                f"(medians, chars); IoU strict {loc['strict_iou']['median']:.2f}, loose {loc['loose_iou']['median']:.2f}; "
-                f"strict span inside truth {_pct(loc['strict_span_inside_truth'])}, loose end past truth {_pct(loc['loose_end_past_truth'])}"
+                f"end undershoot {loc['end_undershoot']['median']:+.0f} (medians, chars); IoU {loc['iou']['median']:.2f}; "
+                f"span inside truth {_pct(loc['span_inside_truth'])}"
             )
+            if "exact_iou" in loc:
+                lines.append(
+                    f"  exact bounds: start error {loc['exact_start_error']['median']:+.0f}, "
+                    f"end error {loc['exact_end_error']['median']:+.0f} (medians, chars); IoU {loc['exact_iou']['median']:.2f}; "
+                    f"inside truth {_pct(loc['exact_span_inside_truth'])}, equal to truth {_pct(loc['exact_span_equals_truth'])}"
+                )
     clus = summary.get("clustering")
     if clus:
         lines.append(

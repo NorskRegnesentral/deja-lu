@@ -27,7 +27,7 @@ def test_tokenize_with_offsets_splits_words_and_keeps_their_offsets():
     assert starts.dtype == np.int64 and len(starts) == len(tokens)
     assert np.all(np.diff(starts) > 0)
     for token, start in zip(tokens, starts.tolist()):
-        word = winnower._WORD.match(TEXT[start:]).group()  # the token's word in the original text
+        word = winnower.WORD.match(TEXT[start:]).group()  # the token's word in the original text
         assert word.casefold() == token
         assert start == 0 or not TEXT[start - 1].isalnum()
     assert w.tokenize_with_offsets("")[0] == [] and w.tokenize_with_offsets("  -- ... ")[0] == []
