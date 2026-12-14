@@ -55,8 +55,8 @@ PAIR_COLUMNS = ("threshold", "recall", "false_positive_rate", "auc", "recall_at_
 PAIR_SCORE_COLUMNS = (("positive_scores", "q05"), ("positive_scores", "q50"), ("negative_scores", "q95"), ("negative_scores", "q100"))
 PAIR_LOCALISATION_COLUMNS = ("start_error", "end_undershoot", "iou", "exact_start_error", "exact_end_error", "exact_iou")
 CLUSTERING_COLUMNS = (
-    "linked", "linked_other", "missed", "false_positive_rate", "source_was_candidate", "linked_given_candidate",
-    "negatives_source_was_candidate", "edges_to_others_per_doc",
+    "recall", "linked", "clustered", "missed", "false_positive_rate", "source_was_candidate", "recall_given_candidate",
+    "negatives_source_was_candidate", "edges_to_others_per_doc", "expansion_complete",
 )
 
 
@@ -160,7 +160,7 @@ def sweep(
     return rows
 
 
-RANKING_COLUMNS = ("pairs_auc", "pairs_recall_at_zero_fp", "pairs_recall", "pairs_false_positive_rate", "clustering_linked", "clustering_missed", "clustering_false_positive_rate")
+RANKING_COLUMNS = ("pairs_auc", "pairs_recall_at_zero_fp", "pairs_recall", "pairs_false_positive_rate", "clustering_recall", "clustering_missed", "clustering_false_positive_rate")
 
 
 def flatten(summary: Dict[str, Any]) -> Dict[str, Any]:
@@ -182,7 +182,7 @@ def flatten(summary: Dict[str, Any]) -> Dict[str, Any]:
 
 def rank(rows: Sequence[Dict[str, Any]], by: str = "pairs_auc", top: int = 10) -> List[Dict[str, Any]]:
     """The ``top`` rows with the highest value of column ``by`` (rows without it are
-    left out); ties are broken by the fewest false positives and the most linked."""
+    left out); ties are broken by the fewest false positives and the highest clustering recall."""
     scored = [r for r in rows if r.get(by) not in (None, "")]
 
     def key(r):
@@ -190,7 +190,7 @@ def rank(rows: Sequence[Dict[str, Any]], by: str = "pairs_auc", top: int = 10) -
             float(r[by]),
             -float(r.get("pairs_false_positive_rate") or 0.0),
             -float(r.get("clustering_false_positive_rate") or 0.0),
-            float(r.get("clustering_linked") or 0.0),
+            float(r.get("clustering_recall") or 0.0),
         )
 
     return sorted(scored, key=key, reverse=True)[:top]

@@ -40,8 +40,8 @@ COMPARATORS = [NbSharedFingerprintsComparator, FingerprintChainComparator]
 # edit rate the model expects about 4 fingerprints for 220 characters (k = 4, w = 6).
 SHORT = 220.0
 # A fragment length the twins (160 tokens, about 45 fingerprints) exceed by a wide
-# margin: the model counts 5.5 characters per word, so 1000 characters would ask for
-# more k-grams than they hold.
+# margin: at about 7 characters per word (estimated from the corpus), 1000 characters
+# would ask for more k-grams than they hold.
 WHOLE = 700.0
 
 
@@ -225,14 +225,21 @@ def test_constructor_accepts_a_path_and_validates(small_dir):
 def test_edit_rate_sets_the_tolerance_of_the_threshold(small):
     default = FingerprintChainComparator(small)
     assert default.edit_rate == comparators.DEFAULT_EDIT_RATE == 0.2
+    # Estimated from the corpus: pseudo-words of CHARS_PER_TOKEN - 1 characters plus a space.
+    c = default.avg_chars_per_word
+    assert c == pytest.approx(CHARS_PER_TOKEN, abs=0.05)
     verbatim = FingerprintChainComparator(small, edit_rate=0.0)
     lenient = FingerprintChainComparator(small, edit_rate=0.4)
     # Fewer tolerated edits: more fingerprints expected, so a higher score threshold.
     assert verbatim.min_score(1000.0) > default.min_score(1000.0) > lenient.min_score(1000.0)
     k, w = LENGTH, WINDOW
-    expected = (1 - 0.4) ** k * (1000.0 / 5.5 - k + 1) * 2 / (w + 1)
+    expected = (1 - 0.4) ** k * (1000.0 / c - k + 1) * 2 / (w + 1)
     assert lenient._expected_fingerprints(1000.0) == pytest.approx(expected)
-    assert verbatim._expected_fingerprints(1000.0) == pytest.approx((1000.0 / 5.5 - k + 1) * 2 / (w + 1))
+    assert verbatim._expected_fingerprints(1000.0) == pytest.approx((1000.0 / c - k + 1) * 2 / (w + 1))
+    fixed = FingerprintChainComparator(small, avg_chars_per_word=5.5)
+    assert fixed._expected_fingerprints(1000.0) == pytest.approx((1 - 0.2) ** k * (1000.0 / 5.5 - k + 1) * 2 / (w + 1))
+    with pytest.raises(ValueError):
+        FingerprintChainComparator(small, avg_chars_per_word=0.0)
     # The same raw score is less of a match under a stricter tolerance.
     score = default.min_score(1000.0)
     assert verbatim._to_probability(score, 1000.0) < 0.5 < lenient._to_probability(score, 1000.0)
@@ -252,8 +259,8 @@ def test_shared_passage_links_every_copy(comparator):
     copies = sorted(PASSAGE_OFFSETS)
     for a, b in itertools.combinations(copies, 2):
         assert comparator.compare(a, b, SHORT) > 0.9, (a, b)
-    # The passage is too short to count as a 1000-character fragment.
-    assert comparator.compare("quote-a", "quote-b", 1000.0) < 0.05
+    # The passage is too short to count as a 1500-character fragment.
+    assert comparator.compare("quote-a", "quote-b", 1500.0) < 0.05
     for name in UNRELATED:
         assert comparator.compare("quote-a", name, SHORT) < 0.05
 

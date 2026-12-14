@@ -80,7 +80,7 @@ def test_sweep_writes_one_row_per_index_and_point(corpus_dir, tmp_path):
     # Rows append across runs; an invalid point is noted, not fatal.
     more = tune.sweep(tune.discover_indexes(str(corpus_dir))[:1], str(corpus_dir / "test_documents.jsonl"), str(out), {"min_votes": [2, 0]}, base, levels=("pairs",), quiet=True)
     assert [r["note"] for r in more] == ["", "skipped: min_votes must be positive"]
-    assert more[0].get("clustering_linked") is None and float(more[0]["pairs_recall"]) == 1.0
+    assert more[0].get("clustering_recall") is None and float(more[0]["pairs_recall"]) == 1.0
     with open(out, newline="", encoding="utf-8") as f:
         assert len(list(csv.DictReader(f))) == 10
     ranking = tune.rank(rows, "pairs_auc", top=3)

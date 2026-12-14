@@ -12,8 +12,11 @@
     deja_lu.run_clustering("my_index", "my_edges")    # text-reuse edges of the corpus
     with deja_lu.ClusteringResults.read_from_dir("my_edges") as results:
         print(results.describe())
-        edges = results.get_edges("some-document")      # DataFrame: its edges, as doc1 or doc2
-        clusters = results.get_clusters("some-document")  # the passages it shares, with every member
+        edges = results.get_edges("some-document")      # its edges, as doc1 or doc2 (dicts)
+        clusters = results.get_clusters("some-document")  # the passages it shares (Cluster objects)
+        members = clusters[0].get_members(include_texts=True)  # Member objects, representative first
+        for cluster in results.iter_clusters(): ...       # every cluster, streamed from disk
+        cluster = results.get_cluster(clusters[0].id)     # by id, e.g. a feature record's cluster_id
         results.write_clusters("clusters.jsonl")          # input of the feature extractor
 
     extractor = deja_lu.FeatureExtractor("nob_Latn", lid="openlid-v3.bin", webgraph="webgraph.npz")
@@ -36,12 +39,15 @@ _LAZY_ATTRS = {
     "run_clustering": ".clustering",
     "read_edges": ".clustering",
     "read_run": ".clustering",
-    "ClusteringResults": ".clustering",
+    "sort_edges": ".clustering",
+    "ClusteringResults": ".clusters",
+    "Cluster": ".clusters",
+    "Member": ".clusters",
     "FeatureExtractor": ".feature_extractor",
     "WebGraph": ".feature_extractor",
     "read_features": ".feature_extractor",
 }
-_SUBMODULES = ("clustering", "comparators", "feature_extractor", "index_builder", "indexes", "seekable", "utils", "winnower")
+_SUBMODULES = ("clustering", "clusters", "comparators", "feature_extractor", "index_builder", "indexes", "seekable", "utils", "winnower")
 
 __all__ = [*_LAZY_ATTRS, *_SUBMODULES]
 

@@ -54,6 +54,12 @@ def test_parse_overrides():
     }
 
 
+def test_avg_chars_per_word_counts_spaces_and_punctuation():
+    assert utils.avg_chars_per_word(["ab cd.", "l'eau"]) == pytest.approx(11 / 3)
+    with pytest.raises(ValueError):
+        utils.avg_chars_per_word(["", "... !"])
+
+
 @pytest.mark.parametrize("layout", ["plain", "gz", "zst", "gz-seekable", "zst-seekable"])
 def test_line_locations_read_back_the_lines(tmp_path, layout):
     compress, in_blocks = (layout.split("-") + [""])[:2]

@@ -94,6 +94,16 @@ def test_corpus_sampling_without_replacement(tmp_path):
         corpus.sample_doc(min_length=10_000)
 
 
+def test_sample_out_of_corpus_reads_again_without_replacement(tmp_path):
+    path, sample = tmp_path / "other.jsonl", tmp_path / "sample.jsonl"
+    write_jsonl(path, make_corpus(50, 10, prefix="other").data)
+    # Skipping 99% of 50 documents cannot give 30 in one pass.
+    testdocs.sample_out_of_corpus(str(path), str(sample), 30)
+    with open(sample, "rb") as f:
+        ids = [orjson.loads(line)["id"] for line in f]
+    assert len(ids) == len(set(ids)) == 30
+
+
 # ------------------------------------------------------------------ negatives
 
 
@@ -180,11 +190,11 @@ def test_edit_keeps_score_above_threshold(positive_generator):
     assert positive_generator.aligner.get_largest_region_score(passage, edited) == score
 
 
-def test_casing_edits_are_rare_and_free_for_the_oracle(positive_generator):
+def test_casing_edits_are_never_favoured_and_free_for_the_oracle(positive_generator):
     weights = positive_generator.edit_weights
     assert len(weights) == len(positive_generator.edit_functions) and weights.sum() == pytest.approx(1.0)
     casing = positive_generator.edit_functions.index(positive_generator.change_casing)
-    assert weights[casing] < min(np.delete(weights, casing))
+    assert weights[casing] <= min(np.delete(weights, casing))  # drawn no more often than any other edit
     text = positive_generator.select_passage(positive_generator.corpus.data[0]["text"])
     recased = positive_generator.change_casing(text)
     assert recased != text and recased.lower() == text.lower()

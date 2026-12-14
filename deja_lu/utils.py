@@ -55,6 +55,19 @@ def normalize_token(token: str) -> str:
     return unicodedata.normalize("NFKC", token).casefold().replace("’", "'")
 
 
+def avg_chars_per_word(texts: Iterable[str]) -> float:
+    """Average number of characters per word (a ``WORD`` match) of the texts: their
+    total length over their total number of words, so that spaces and punctuation
+    count towards the words.  ``ValueError`` if the texts hold no word."""
+    nb_chars = nb_words = 0
+    for text in texts:
+        nb_chars += len(text)
+        nb_words += sum(1 for _ in WORD.finditer(text))
+    if nb_words == 0:
+        raise ValueError("the texts hold no word")
+    return nb_chars / nb_words
+
+
 def generate_batches(
     data_stream: Any, stop_after: Optional[int], batch_size: int = 256
 ) -> Iterator[List[Tuple[str, str]]]:

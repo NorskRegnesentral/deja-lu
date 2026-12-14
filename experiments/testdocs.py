@@ -8,10 +8,10 @@ of their best local alignment (see ``experiments/aligner.py``).
 
 Positive test documents
     1. A passage of about ``sw_threshold`` characters (default 1000, plus a small
-       slack of 5 %) is taken from a corpus document, at sentence boundaries.
+       slack of 3 %) is taken from a corpus document, at sentence boundaries.
     2. Random surface edits are applied to it one at a time (hyphenation, boilerplate
-       insertions, switches of unicode normalisation and, more rarely, casing changes,
-       which the case-insensitive oracle does not even see), until the next edit
+       insertions, switches of unicode normalisation and casing changes, which the
+       case-insensitive oracle does not even see), until the next edit
        would bring the SW score with the original passage below ``sw_threshold``.
        The score of the positives thus lands just above the threshold, which only
        leaves room for a handful of edits.
@@ -44,6 +44,10 @@ and half negatives) is built from a corpus in one call::
         'eval_data/outofcorpus_sample.jsonl',  # texts NOT in the corpus (pads the positives)
         'eval_data/test_documents.jsonl',
         nb_docs=2000, pos_sw_threshold=1000, neg_sw_threshold=100)"
+
+The out-of-corpus sample can be drawn from a corpus that is not indexed with
+``sample_out_of_corpus('/path/to/other_corpus', 'eval_data/outofcorpus_sample.jsonl',
+20000)``.
 
 Each step can also be run on its own (for instance to spread the LLM-based negatives
 over several GPU jobs appending to the same file), using the same intermediate files:
@@ -380,7 +384,7 @@ class PositiveGenerator:
             target_length: length (in characters) the positives are padded to (0: no
                 padding).
             slack: room left for the edits: the passage is up to slack characters
-                longer than sw_threshold (default: 5 % of sw_threshold).
+                longer than sw_threshold (default: 3 % of sw_threshold).
             used_padding_ids: ids of the documents of other_corpus already used as
                 padding by a previous run (see pad): they are left for last.
         """
@@ -388,7 +392,7 @@ class PositiveGenerator:
         self.other_corpus = corpus if other_corpus is None else other_corpus
         self.sw_threshold = sw_threshold
         self.target_length = target_length
-        self.slack = 0.05 * sw_threshold if slack is None else slack
+        self.slack = 0.03 * sw_threshold if slack is None else slack
         if self.slack <= 0:
             raise ValueError("slack must be positive")
         # Padding documents are drawn without replacement from a shuffled pool, which
@@ -401,14 +405,14 @@ class PositiveGenerator:
         self.aligner = aligner.LocalAligner()  # case-insensitive: casing changes cost nothing
         # Edit types and their sampling weights.  Casing changes neither move the
         # oracle score nor, since the winnower casefolds, the fingerprints: they are
-        # kept as a reality check but drawn rarely, to leave room for the others.
+        # kept as a reality check but drawn no more often than any other edit.
         self.edit_functions = [
             self.add_hyphenation,
             self.change_casing,
             self.add_boilerplate_segment,
             self.switch_normalisation,
         ]
-        self.edit_weights = np.array([0.3, 0.1, 0.3, 0.3])
+        self.edit_weights = np.array([0.2, 0.2, 0.2, 0.4])
 
     def sample(self) -> Optional[dict]:
         """Generate one positive test document: a passage of a random corpus document,
@@ -1084,7 +1088,7 @@ def sample_corpus(
     output_path: str,
     skip_prob: float = 0.9,
     min_length: int = 3_000,
-    max_length: int = 50_000,
+    max_length: Optional[int] = 50_000,
 ) -> str:
     """Step 1: write nb_docs documents of a corpus to output_path (JSONL, one document
     per line, with normalised ``id`` and ``text`` fields).
@@ -1176,12 +1180,37 @@ def sample_corpus(
     return output_path
 
 
+def sample_out_of_corpus(
+    corpus_file: Union[str, Iterable[str]],
+    sample_file: str,
+    nb_samples: int,
+    skip_prob: float = 0.99,
+    min_length: int = 200,
+    max_length: Optional[int] = None,
+) -> str:
+    """Write nb_samples documents of a corpus that is *not* indexed (another crawl,
+    another language variant...) to sample_file: the out-of-corpus sample padding the
+    positives.  The more texts in it, the less often a text pads several positives
+    (each reuse creates spurious matches between test documents).
+
+    As for :func:`sample_corpus`, which it calls, this is no true random sampling:
+    each file is read from the start skipping most documents (skip_prob), and read
+    again, leaving out the documents already sampled, until nb_samples are reached.
+    Any text length is welcome for padding, hence the loose length bounds.
+
+    Returns: sample_file.
+    """
+    return sample_corpus(
+        corpus_file, nb_samples, sample_file, skip_prob=skip_prob, min_length=min_length, max_length=max_length
+    )
+
+
 def _sampling_pass(
     corpus_files: List[str],
     nb_docs: int,
     skip_prob: float,
     min_length: int,
-    max_length: int,
+    max_length: Optional[int],
     seen_ids: set,
     write: Callable[[dict], None],
 ) -> int:

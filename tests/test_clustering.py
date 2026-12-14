@@ -9,14 +9,13 @@ import os
 
 import numpy as np
 import pytest
-from test_retrieval import CHARS_PER_TOKEN, LENGTH, PASSAGE_OFFSETS, SMALL_DOCS, UNRELATED, WINDOW, exact_token_span, write_corpus
+from test_retrieval import CHARS_PER_TOKEN, LENGTH, PASSAGE_OFFSETS, SMALL_DOCS, UNRELATED, WINDOW, write_corpus
 
 from deja_lu import clustering
 from deja_lu.clustering import (
     EDGE_DTYPE,
     AllFingerprints,
     ClusteringParams,
-    ClusteringResults,
     CountVotes,
     RarityVotes,
     WindowMinDf,
@@ -28,6 +27,7 @@ from deja_lu.clustering import (
     read_run,
     run_clustering,
 )
+from deja_lu.clusters import ClusteringResults
 from deja_lu.index_builder import build_index
 from deja_lu.indexes import ForwardIndex
 
@@ -309,7 +309,11 @@ def test_run_clustering_single_job_and_restart(index_dir, index, tmp_path):
     run_clustering(index_dir, out, PARAMS, n_workers=2)
     n_ranges = -(-index.num_documents // PARAMS.range_size)
     assert completed_ranges(out) == set(range(n_ranges))
-    assert sorted(os.listdir(out)) == ["done-0000.jsonl", "edges-0000.bin", "params.json"]
+    # A single job ends by sorting the edges by representative.
+    assert sorted(os.listdir(out)) == [
+        "by_doc1.json", "by_doc1.npy", "by_doc1_bounds.npy", "done-0000.jsonl", "edges-0000.bin", "params.json"
+    ]
+    assert clustering.sorted_up_to_date(out)
     edges = read_edges(out)
     check_edges(index, edges)
     assert clustering.read_params(out) == PARAMS
@@ -317,10 +321,10 @@ def test_run_clustering_single_job_and_restart(index_dir, index, tmp_path):
     ranges = [r for r, _ in clustering.iter_edges(out)]
     assert sorted(ranges) == list(range(n_ranges))
 
-    # A second run finds nothing to do and changes nothing.
-    before = {name: os.path.getsize(os.path.join(out, name)) for name in os.listdir(out)}
+    # A second run finds nothing to do and changes nothing (the sorted copy included).
+    before = {name: os.stat(os.path.join(out, name)).st_mtime_ns for name in os.listdir(out)}
     run_clustering(index_dir, out, PARAMS, n_workers=1)
-    assert {name: os.path.getsize(os.path.join(out, name)) for name in os.listdir(out)} == before
+    assert {name: os.stat(os.path.join(out, name)).st_mtime_ns for name in os.listdir(out)} == before
     assert read_edges(out).tolist() == edges.tolist()
 
     # Different parameters, or another index, are refused unless the directory is emptied.
@@ -347,174 +351,6 @@ def test_run_clustering_single_job_and_restart(index_dir, index, tmp_path):
         read_run(out)
 
 
-@pytest.fixture(scope="module")
-def results(index_dir, tmp_path_factory):
-    out = str(tmp_path_factory.mktemp("results") / "edges")
-    run_clustering(index_dir, out, PARAMS, n_workers=1)
-    with ClusteringResults.read_from_dir(out) as results:
-        yield results
-
-
-def test_results_read_the_run_and_its_index(results, index_dir, tmp_path):
-    assert results.params == PARAMS and os.path.samefile(results.index_dir, index_dir)
-    assert results.index.num_documents == len(SMALL_DOCS)
-    assert results.edges.dtype == EDGE_DTYPE and len(results.edges) == len(read_edges(results.out_dir))
-    # The index can be given explicitly (e.g. after a move); a missing one is reported.
-    with ClusteringResults.read_from_dir(results.out_dir, index_dir=index_dir) as same:
-        assert same.edges.tolist() == results.edges.tolist()
-    with pytest.raises(ValueError, match="pass index_dir"):
-        ClusteringResults.read_from_dir(results.out_dir, index_dir=str(tmp_path / "nowhere"))
-    text = results.describe()
-    assert f"{len(results.edges)} edges" in text and "largest stars" in text and "score quantiles" in text
-
-
-def test_results_edges_of_a_document(results):
-    pd = pytest.importorskip("pandas")
-    ids = {name: results.index.doc_id(name) for name, _ in SMALL_DOCS}
-    hub = min(PASSAGE_OFFSETS, key=ids.get)
-    for name in PASSAGE_OFFSETS:
-        frame = results.get_edges(name)
-        assert isinstance(frame, pd.DataFrame) and list(frame.columns) == list(clustering.EDGE_FIELDS)
-        assert ((frame["doc1"] == name) | (frame["doc2"] == name)).all()
-        assert (frame["doc1_start"] < frame["doc1_end"]).all() and (frame["doc2_start"] < frame["doc2_end"]).all()
-        assert (frame["score"] > 0).all()
-        expected = {(int(e["doc2"]), int(e["doc1"])) for e in results.edges if ids[name] in (int(e["doc1"]), int(e["doc2"]))}
-        assert {(ids[a], ids[b]) for a, b in zip(frame["doc2"], frame["doc1"])} == expected
-        assert len(frame) == len(expected)
-        if name != hub:  # every copy is linked to the hub of the passage
-            assert hub in set(frame["doc1"])
-    # The hub is doc1 of every edge of the passage; an unrelated document has none.
-    assert (results.get_edges(hub)["doc1"] == hub).all() or hub in {"orig", "twin"}
-    for name in UNRELATED:
-        assert len(results.get_edges(name)) == 0
-    with pytest.raises(KeyError):
-        results.get_edges("no-such-document")
-    # The whole set, in one frame or in batches.
-    whole = results.get_all_edges()
-    assert len(whole) == len(results.edges) and list(whole.columns) == list(clustering.EDGE_FIELDS)
-    batches = list(results.iter_all_edges(batch_size=2))
-    assert [len(b) for b in batches] == [2] * (len(whole) // 2) + ([len(whole) % 2] if len(whole) % 2 else [])
-    assert pd.concat(batches, ignore_index=True).equals(whole)
-    assert whole["doc1"].tolist() == results.index.doc_names(results.edges["doc1"])
-
-
-def test_results_clusters_group_the_edges_by_passage(results, tmp_path):
-    ids = {name: results.index.doc_id(name) for name, _ in SMALL_DOCS}
-    clusters = results.get_clusters()
-    assert clusters == list(results.iter_clusters())
-    assert len(clusters) >= 2  # the passage star (merged with the twins' whole document when a twin is its hub), the pair
-    for c in clusters:
-        rep = c["docs"][0]
-        assert c["representative"] == rep["id"] and (rep["start"], rep["end"]) == (c["start"], c["end"])
-        assert c["id"] == f"c{ids[rep['id']]}_{c['start']}"
-        assert rep["score"] == max(d["score"] for d in c["docs"][1:])
-        for d in c["docs"]:
-            assert d["start"] < d["end"] and d["score"] > 0 and set(d) == {"id", "start", "end", "score"}
-            assert ids[d["id"]] >= ids[rep["id"]]
-        # The members are exactly the edges of the representative over that region.
-        assert len(c["docs"]) - 1 == np.count_nonzero(
-            (results.edges["doc1"] == ids[rep["id"]]) & (results.edges["doc1_start"] < c["end"]) & (results.edges["doc1_end"] > c["start"])
-        )
-    # Every edge belongs to exactly one cluster.
-    assert sum(len(c["docs"]) - 1 for c in clusters) == len(results.edges)
-    # The passage: one cluster around its hub holding every other copy...
-    hub = min(PASSAGE_OFFSETS, key=ids.get)
-    passage = [c for c in clusters if c["representative"] == hub and PASSAGE_OFFSETS[hub] * CHARS_PER_TOKEN <= c["start"] < (PASSAGE_OFFSETS[hub] + 40) * CHARS_PER_TOKEN]
-    if hub in ("orig", "twin"):  # the twins' whole-document cluster contains the passage
-        passage = [c for c in clusters if c["representative"] == hub]
-    assert len(passage) == 1
-    members = {d["id"] for d in passage[0]["docs"]}
-    assert set(PASSAGE_OFFSETS) <= members
-    # ...and the twins' whole document is a cluster of its own when the hub is a quote.
-    first = min(("orig", "twin"), key=ids.get)
-    if hub != first:
-        whole = [c for c in clusters if c["representative"] == first and c["start"] < WINDOW * CHARS_PER_TOKEN]
-        assert len(whole) == 1 and {d["id"] for d in whole[0]["docs"]} == {"orig", "twin"}
-    # The clusters of one document: as representative or as member.
-    for name in list(PASSAGE_OFFSETS) + ["pair-b"]:
-        own = results.get_clusters(name)
-        assert own and all(any(d["id"] == name for d in c["docs"]) for c in own)
-        assert own == [c for c in clusters if any(d["id"] == name for d in c["docs"])]
-    assert results.get_clusters("solo-1") == []
-    # Written as JSONL, the clusters are what the feature extractor reads.
-    path = str(tmp_path / "clusters.jsonl")
-    assert results.write_clusters(path) == len(clusters)
-    with open(path, "rb") as f:
-        rows = [json.loads(line) for line in f]
-    assert rows == json.loads(json.dumps(clusters))
-    from deja_lu import feature_extractor
-
-    memberships = feature_extractor.memberships_of(feature_extractor.read_clusters(path))
-    assert set(memberships) == {d["id"].encode("utf-8") for c in clusters for d in c["docs"]}
-    assert all((start, end) != (-1, -1) for spans in memberships.values() for _, start, end in spans)
-
-
-def test_results_settle_exact_bounds_and_attach_texts(results, tmp_path):
-    pd = pytest.importorskip("pandas")
-    docs = dict(SMALL_DOCS)
-    texts = {name: " ".join(tokens) for name, tokens in SMALL_DOCS}
-    edge_columns, exact_columns, text_columns = (list(f) for f in (clustering.EDGE_FIELDS, clustering.EXACT_FIELDS, clustering.TEXT_FIELDS))
-    plain = results.get_edges("quote-a")
-    frame = results.get_edges("quote-a", include_exact_bounds=True, include_texts=True)
-    assert list(frame.columns) == edge_columns + exact_columns + text_columns and len(frame) == len(plain) > 0
-    assert frame[edge_columns].equals(plain)
-    for row in frame.itertuples():
-        a, b = row.doc1, row.doc2
-        assert row.doc1_text == texts[a] and row.doc2_text == texts[b]
-        assert row.doc1_exact_start <= row.doc1_start < row.doc1_end <= row.doc1_exact_end
-        assert row.doc2_exact_start <= row.doc2_start < row.doc2_end <= row.doc2_exact_end
-        # The passages are the same words, cut at the exact bounds...
-        assert row.doc1_passage == texts[a][row.doc1_exact_start : row.doc1_exact_end]
-        assert row.doc2_passage == texts[b][row.doc2_exact_start : row.doc2_exact_end] == row.doc1_passage
-        # ...which are those of the copied passage, extended over any equal neighbour.
-        expected = exact_token_span(docs[a], docs[b], PASSAGE_OFFSETS[a], PASSAGE_OFFSETS[b], 40)
-        assert (row.doc1_exact_start, row.doc1_exact_end, row.doc2_exact_start, row.doc2_exact_end) == expected
-    # Each option on its own; the passage then follows the recorded bounds.
-    frame = results.get_edges("quote-a", include_texts=True)
-    assert list(frame.columns) == edge_columns + text_columns
-    for row in frame.itertuples():
-        assert row.doc1_passage == texts[row.doc1][row.doc1_start : row.doc1_end]
-        assert row.doc2_passage == texts[row.doc2][row.doc2_start : row.doc2_end]
-    frame = results.get_edges("quote-a", include_exact_bounds=True)
-    assert list(frame.columns) == edge_columns + exact_columns
-    empty = results.get_edges("solo-1", include_exact_bounds=True, include_texts=True)
-    assert len(empty) == 0 and list(empty.columns) == edge_columns + exact_columns + text_columns
-    # The whole set, in one frame or in batches, settles every edge alike.
-    whole = results.get_all_edges(include_exact_bounds=True, include_texts=True)
-    assert list(whole.columns) == edge_columns + exact_columns + text_columns and len(whole) == len(results.edges)
-    batches = list(results.iter_all_edges(batch_size=2, include_exact_bounds=True, include_texts=True))
-    assert pd.concat(batches, ignore_index=True).equals(whole)
-    assert (whole["doc1_exact_start"] <= whole["doc1_start"]).all() and (whole["doc2_exact_end"] >= whole["doc2_end"]).all()
-    for row in whole.itertuples():
-        assert row.doc1_passage == row.doc2_passage == texts[row.doc1][row.doc1_exact_start : row.doc1_exact_end]
-    # The twins' edge spans the whole document once settled.
-    twins = whole[(whole["doc1"].isin(["orig", "twin"])) & (whole["doc2"].isin(["orig", "twin"]))]
-    assert len(twins) == 1 and twins.iloc[0]["doc1_passage"] == texts["orig"]
-
-    # Clusters: the same dictionaries, with the exact bounds, the texts and the passages.
-    clusters = results.get_clusters(include_exact_bounds=True, include_texts=True)
-    base = results.get_clusters()
-    assert len(clusters) == len(base) > 0
-    for c, b in zip(clusters, base):
-        assert {k: v for k, v in c.items() if k != "docs"} == {k: v for k, v in b.items() if k != "docs"}
-        for d, q in zip(c["docs"], b["docs"]):
-            assert {k: d[k] for k in q} == q and set(d) == set(q) | {"exact_start", "exact_end", "text", "passage"}
-            assert d["text"] == texts[d["id"]] and d["exact_start"] <= d["start"] < d["end"] <= d["exact_end"]
-            assert d["passage"] == d["text"][d["exact_start"] : d["exact_end"]]
-            assert d["passage"] in c["docs"][0]["passage"]  # the representative's span covers every member's
-    only_texts = results.get_clusters(include_texts=True)
-    for c in only_texts:
-        for d in c["docs"]:
-            assert set(d) == {"id", "start", "end", "score", "text", "passage"} and d["passage"] == d["text"][d["start"] : d["end"]]
-    assert results.get_clusters("quote-a", include_exact_bounds=True, include_texts=True) == [
-        c for c in clusters if any(d["id"] == "quote-a" for d in c["docs"])
-    ]
-    path = str(tmp_path / "clusters.jsonl")
-    assert results.write_clusters(path, include_exact_bounds=True, include_texts=True) == len(clusters)
-    with open(path, "rb") as f:
-        assert [json.loads(line) for line in f] == json.loads(json.dumps(clusters))
-
-
 def test_run_clustering_over_several_jobs(index_dir, index, tmp_path):
     out = str(tmp_path / "edges")
     for job in (2, 0, 1):
@@ -524,6 +360,13 @@ def test_run_clustering_over_several_jobs(index_dir, index, tmp_path):
     assert completed_ranges(out) == set(range(n_ranges))
     edges = read_edges(out)
     check_edges(index, edges)
+    # The jobs of an array do not sort the edges; a single job submitted afterwards
+    # sorts them without redoing any range.
+    assert not os.path.exists(os.path.join(out, clustering.SORTED_META_FILE)) and not clustering.sorted_up_to_date(out)
+    sizes = {name: os.path.getsize(os.path.join(out, name)) for name in os.listdir(out)}
+    run_clustering(index_dir, out, PARAMS, n_workers=1)
+    assert clustering.sorted_up_to_date(out)
+    assert {name: os.path.getsize(os.path.join(out, name)) for name in sizes} == sizes
     # Same edges as a single job, up to order.
     single = str(tmp_path / "single")
     run_clustering(index_dir, single, PARAMS, n_workers=1)
@@ -544,19 +387,65 @@ def test_partial_records_of_a_crashed_job_are_ignored(index_dir, index, tmp_path
     out = str(tmp_path / "edges")
     run_clustering(index_dir, out, PARAMS, n_workers=1)
     edges = read_edges(out)
-    # Records appended without a manifest line (a job killed mid-write) are invisible...
+    # Records appended without a manifest line (a job killed mid-write, here in the
+    # middle of a record) are invisible...
     with open(os.path.join(out, "edges-0000.bin"), "ab") as f:
-        f.write(np.zeros(3, dtype=EDGE_DTYPE).tobytes())
+        f.write(np.zeros(3, dtype=EDGE_DTYPE).tobytes() + b"\x01" * 5)
     assert read_edges(out).tolist() == edges.tolist()
     # ...and a manifest with a missing range makes that range run again.
     done_path = os.path.join(out, "done-0000.jsonl")
     with open(done_path, "r", encoding="utf-8") as f:
         lines = [json.loads(line) for line in f]
+    missing = [line for line in lines if line["n_edges"]][-1]["range"]
     with open(done_path, "w", encoding="utf-8") as f:
-        for line in lines[:-1]:
-            f.write(json.dumps(line) + "\n")
-    missing = lines[-1]["range"]
+        for line in lines:
+            if line["range"] != missing:
+                f.write(json.dumps(line) + "\n")
     assert missing not in completed_ranges(out)
+    assert not clustering.sorted_up_to_date(out)
     run_clustering(index_dir, out, PARAMS, n_workers=1)
     assert completed_ranges(out) == {line["range"] for line in lines}
     assert sorted(map(tuple, read_edges(out).tolist())) == sorted(map(tuple, edges.tolist()))
+    # The records of the range rerun start in the middle of a record of the file;
+    # the single job sorted the edges again, those records included.
+    with open(done_path, "r", encoding="utf-8") as f:
+        rerun = [json.loads(line) for line in f][-1]
+    assert rerun["range"] == missing and rerun["offset"] % EDGE_DTYPE.itemsize != 0
+    assert clustering.sorted_up_to_date(out)
+    with ClusteringResults.read_from_dir(out) as results:
+        assert sorted(map(tuple, results.edges.tolist())) == sorted(map(tuple, edges.tolist()))
+        for d in range(missing * PARAMS.range_size, min((missing + 1) * PARAMS.range_size, index.num_documents)):
+            assert results._as_doc2(d).tolist() == edges[edges["doc2"] == d].tolist()
+
+
+def test_sort_edges_orders_the_edges_by_representative(index_dir, index, tmp_path):
+    out = str(tmp_path / "edges")
+    run_clustering(index_dir, out, PARAMS, n_workers=1)
+    edges = read_edges(out)
+    expected = edges[np.lexsort((edges["doc2"], edges["doc1_start"], edges["doc1"]))]
+
+    def check(block_size):
+        assert clustering.sorted_up_to_date(out)
+        copy = np.load(os.path.join(out, clustering.SORTED_FILE))
+        assert copy.dtype == EDGE_DTYPE and copy.tolist() == expected.tolist()
+        bounds = np.load(os.path.join(out, clustering.SORTED_BOUNDS_FILE))
+        assert bounds.tolist() == [0] + np.cumsum(np.bincount(edges["doc1"].astype(np.int64) // block_size)).tolist()
+        with open(os.path.join(out, clustering.SORTED_META_FILE), "r", encoding="utf-8") as f:
+            meta = json.load(f)
+        assert meta["block_size"] == block_size and meta["n_edges"] == len(edges)
+        assert not [name for name in os.listdir(out) if name.endswith(".tmp")]
+        # The reader finds the edges of every document through the coarse index.
+        with ClusteringResults.read_from_dir(out) as results:
+            assert results.edges.tolist() == expected.tolist()
+            for d in range(index.num_documents + 3):
+                assert results._as_doc1(d).tolist() == expected[expected["doc1"] == d].tolist()
+                assert results._as_doc2(d).tolist() == edges[edges["doc2"] == d].tolist()
+
+    check(clustering.DOC1_BLOCK)  # written by the single-job run
+    # Blocks of one id and a tiny memory budget: units of a block (one per
+    # representative), scattered and sorted by two workers.
+    assert len(clustering._sort_units(np.bincount(edges["doc1"].astype(np.int64)), 1)) - 1 >= 2
+    clustering.sort_edges(out, n_workers=2, max_memory_gb=1e-9, block_size=1)
+    check(1)
+    with pytest.raises(ValueError):
+        clustering.sort_edges(out, block_size=0)

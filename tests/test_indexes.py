@@ -130,9 +130,9 @@ def index_dir(tmp_path_factory):
     return str(path)
 
 
-@pytest.fixture(params=[False, True], ids=["mmap", "df_in_memory"])
+@pytest.fixture(params=[{}, {"df_in_memory": True}, {"names_in_memory": True}], ids=["mmap", "df_in_memory", "names_in_memory"])
 def index(index_dir, request):
-    idx = ForwardIndex(index_dir, df_in_memory=request.param)
+    idx = ForwardIndex(index_dir, **request.param)
     yield idx
     idx.close()
 
@@ -173,6 +173,7 @@ def test_doc_names(index):
     assert [index.doc_name(i) for i in range(3)] == NAMES
     assert sorted(NAMES) == ["doc-a", "doc-b", "doc-c"]
     assert [index.doc_id(n) for n in NAMES] == [0, 1, 2]
+    assert index.doc_names(np.array([2, 0, 2])) == [NAMES[2], NAMES[0], NAMES[2]]
     for absent in ("doc-z", "", "doc-a\x00", "x" * (MAX_DOC_NAME_BYTES + 1)):
         with pytest.raises(KeyError):
             index.doc_id(absent)

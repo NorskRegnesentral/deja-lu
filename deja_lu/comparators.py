@@ -34,8 +34,9 @@ kernels are plain functions on NumPy arrays and sit at the end of the module.
 
 from __future__ import annotations
 
+import warnings
 from abc import ABC, abstractmethod
-from typing import List, Sequence, Tuple, Union
+from typing import List, Optional, Sequence, Tuple, Union
 
 import numpy as np
 from numba import njit
@@ -45,16 +46,17 @@ from . import utils
 from .indexes import ForwardIndex
 
 # Average number of characters per word (including trailing space) for typical
-# English text.  This is the size of one k-gram sliding step and is used to
-# convert a fragment length in characters to an expected fingerprint count, and
-# word-based distances (clustering thresholds, k-gram length) to characters.
+# English text, used when the index cannot estimate it from its own texts (see
+# ForwardIndex.get_avg_chars_per_word).  This is the size of one k-gram sliding
+# step and is used to convert a fragment length in characters to an expected
+# fingerprint count.
 _AVG_CHARS_PER_WORD: float = 5.5
 
 # Default clustering thresholds of FingerprintChainComparator, in characters: a
 # gap of about 20 words between consecutive matches (measured in the document
 # without an insertion, see cluster_rectangle) is bridged, and a local insertion
 # or deletion of about 12 words, in either document, keeps the alignment.
-DEFAULT_POSITION_THRESHOLD = 110
+DEFAULT_POSITION_THRESHOLD = 120
 DEFAULT_OFFSET_THRESHOLD = 65
 
 # A document ready for comparison: its fingerprint ids and their positions, both
@@ -112,6 +114,11 @@ class _BaseComparator(ABC):
         fraction of the words of a passage that may have been edited for it to
         still count as reuse (default: :data:`DEFAULT_EDIT_RATE`, 0.2; see
         :meth:`_to_probability`).
+    avg_chars_per_word : float or None
+        Average number of characters per word :math:`\bar{c}` of the probability
+        model (default: estimated from the indexed texts by
+        ``ForwardIndex.get_avg_chars_per_word``, or 5.5 with a warning if the index
+        cannot read them back).
 
     """
 
@@ -121,16 +128,22 @@ class _BaseComparator(ABC):
         rarity_weighted: bool = False,
         dispersion: float = 0.5,
         edit_rate: float = DEFAULT_EDIT_RATE,
+        avg_chars_per_word: Optional[float] = None,
     ):
         if dispersion <= 0:
             raise ValueError("dispersion must be positive")
         if not 0.0 <= edit_rate < 1.0:
             raise ValueError("edit_rate must lie in [0, 1)")
+        if avg_chars_per_word is not None and avg_chars_per_word <= 0:
+            raise ValueError("avg_chars_per_word must be positive")
         self._owns_index = not isinstance(index, ForwardIndex)
         self.index = ForwardIndex(index) if self._owns_index else index
         self.rarity_weighted = rarity_weighted
         self.dispersion = dispersion
         self.edit_rate = edit_rate
+        self.avg_chars_per_word = (
+            self._estimate_avg_chars_per_word() if avg_chars_per_word is None else avg_chars_per_word
+        )
         self.index_metadata = self.index.get_metadata()
         # Rarity weights are calibrated once from the index so that scores stay on
         # the scale of a plain count (see RarityWeighting); summing unequal weights
@@ -139,6 +152,17 @@ class _BaseComparator(ABC):
         self._score_dispersion = dispersion + (
             self.weighting.extra_dispersion if self.weighting else 0.0
         )
+
+    def _estimate_avg_chars_per_word(self) -> float:
+        try:
+            return self.index.get_avg_chars_per_word()
+        except (ValueError, OSError) as e:
+            warnings.warn(
+                f"Cannot estimate the average number of characters per word of {self.index.index_dir} "
+                f"({e}): using {_AVG_CHARS_PER_WORD}",
+                stacklevel=3,
+            )
+            return _AVG_CHARS_PER_WORD
 
     # ------------------------------------------------------------------ public
 
@@ -224,7 +248,7 @@ class _BaseComparator(ABC):
         (see :meth:`_to_probability`)."""
         k = self.index_metadata["length"]
         w = self.index_metadata["window_size"]
-        n_kgrams = max(min_fragment_length / _AVG_CHARS_PER_WORD - k + 1, 1.0)
+        n_kgrams = max(min_fragment_length / self.avg_chars_per_word - k + 1, 1.0)
         corrected_ngrams = (1 - self.edit_rate) ** k * n_kgrams
         return corrected_ngrams * 2 / (w + 1)
 
@@ -236,8 +260,9 @@ class _BaseComparator(ABC):
         **Model.**  Let :math:`n` be the observed score (number of shared fingerprints,
         or sum of their weights) and :math:`L_0` = ``min_fragment_length`` in
         characters.  A passage of :math:`L_0` characters holds about
-        :math:`L_0 / \bar{c} - k + 1` k-grams, with :math:`\bar{c} \approx 5.5`
-        characters per word, and winnowing with window :math:`w` keeps on average a
+        :math:`L_0 / \bar{c} - k + 1` k-grams, with :math:`\bar{c}` the average number
+        of characters per word (``avg_chars_per_word``, about 5.5 for English and 6
+        for Norwegian), and winnowing with window :math:`w` keeps on average a
         fraction :math:`2 / (w + 1)` of them.  A k-gram survives independent word
         edits at rate :math:`\epsilon` with probability :math:`(1 - \epsilon)^k`, so
         the expected number of shared fingerprints for a passage of :math:`L_0`
@@ -246,7 +271,8 @@ class _BaseComparator(ABC):
         .. math::
             N_0 = (1 - \epsilon)^k \left(\frac{L_0}{\bar{c}} - k + 1\right) \frac{2}{w + 1}
 
-        (:math:`N_0 \approx 13` for :math:`L_0 = 1000`, :math:`k = 5`, :math:`w = 8`,
+        (:math:`N_0 \approx 13` for :math:`L_0 = 1000`, :math:`\bar{c} = 5.5`,
+        :math:`k = 5`, :math:`w = 8`,
         :math:`\epsilon = 0.2`, and :math:`\approx 31` with :math:`\epsilon = 0.05`;
         see :meth:`_expected_fingerprints`).  The edit rate
         :math:`\epsilon` (``edit_rate``) is a tolerance, not a measurement: it sets
@@ -330,11 +356,13 @@ class FingerprintChainComparator(_BaseComparator):
         See :class:`_BaseComparator` (default: 0.5).
     edit_rate : float
         See :class:`_BaseComparator` (default: :data:`DEFAULT_EDIT_RATE`).
+    avg_chars_per_word : float or None
+        See :class:`_BaseComparator` (default: estimated from the index).
     position_threshold : int
         Maximum gap between neighbouring matches, in characters, measured in the
         document where it is smaller (the one without an insertion): the longest
         stretch without a shared fingerprint that a passage survives (default:
-        110, about 20 words -- the gap a single edited word can open with
+        120, about 20 words -- the gap a single edited word can open with
         ``k = 5``, ``w = 8``: ``k + 2w - 1`` k-grams).
     offset_threshold : int
         Maximum difference in position offset between neighbours, in characters:
@@ -356,8 +384,15 @@ class FingerprintChainComparator(_BaseComparator):
         position_threshold: int = DEFAULT_POSITION_THRESHOLD,
         offset_threshold: int = DEFAULT_OFFSET_THRESHOLD,
         min_cluster_size: int = 5,
+        avg_chars_per_word: Optional[float] = None,
     ):
-        super().__init__(index, rarity_weighted=rarity_weighted, dispersion=dispersion, edit_rate=edit_rate)
+        super().__init__(
+            index,
+            rarity_weighted=rarity_weighted,
+            dispersion=dispersion,
+            edit_rate=edit_rate,
+            avg_chars_per_word=avg_chars_per_word,
+        )
         if position_threshold < 0 or offset_threshold < 0:
             raise ValueError("position_threshold and offset_threshold must be non-negative")
         if min_cluster_size < 1:

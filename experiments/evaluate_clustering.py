@@ -26,14 +26,18 @@ Two levels are evaluated, with the parameters of a clustering run
    intersection over union of both spans with the truth.
 2. **Clustering** (:func:`evaluate_clustering`): the whole edge extraction
    (:func:`deja_lu.clustering.cluster_docs`) on the test documents and their
-   sources (a test document links to its source whichever of the two has the
-   smaller id).  A positive is *linked* when an edge joins it to its source with a
-   span overlapping the true passage; linked to *another* document otherwise (its
-   source may have copies in the corpus, whose hub takes the edge: neither a hit nor
-   a miss), or *missed*.  A negative with an edge to its source is a false positive.
-   Candidate generation is measured apart (:func:`deja_lu.clustering.candidate_votes`):
-   whether the source of each positive qualified as a candidate at all, which tells a
-   miss of the voting from a chain rejected by the comparator.
+   sources, then on the corpus documents their edges reach, for a few rounds
+   (``EXPANSION_ROUNDS``), so that the clusters (connected components of the edges)
+   joining them are known.  A pair is clustered when the test document lands in
+   the cluster of its source: directly (*linked*: an edge joins them) or through
+   other documents (*clustered*: e.g. through a copy of the source elsewhere in
+   the corpus, the hub of the passage).  An edge touching a positive counts only
+   if it overlaps the true passage: the rest of a positive is out-of-corpus
+   padding.  Recall is the rate of positives clustered with their source, the
+   false-positive rate that of negatives.  Candidate generation is measured apart
+   (:func:`deja_lu.clustering.candidate_votes`): whether the source of each
+   positive qualified as a candidate at all, which tells a miss of the voting from
+   a chain rejected by the comparator.
 
 Usage::
 
@@ -67,6 +71,9 @@ from deja_lu.indexes import ForwardIndex  # noqa: E402
 
 POSITIVE, NEGATIVE = "positive", "negative"  # the ``type`` of a test document (testdocs.POSITIVE / NEGATIVE)
 QUANTILES = (0.0, 0.05, 0.25, 0.5, 0.75, 0.95, 1.0)
+# Rounds of clustering of the corpus documents reached by the edges of the test
+# documents and their sources (see _expanded_edges).
+EXPANSION_ROUNDS = 3
 
 
 # ---------------------------------------------------------------------------
@@ -329,12 +336,16 @@ def evaluate_clustering(
     docs: Sequence[TestDoc],
     params: ClusteringParams,
     comparator: Optional[FingerprintChainComparator] = None,
+    expansion_rounds: int = EXPANSION_ROUNDS,
 ) -> Tuple[Dict[str, Any], List[dict]]:
     """Level 2 (see the module docstring): ``(summary, records)`` with one record per
     test document (its outcome and its edges)."""
     comparator = comparator or params.comparator(index)
     doc_ids = np.unique(np.array([d.doc_id for d in docs] + [d.source_id for d in docs], dtype=np.int64))
-    edges = cluster_docs(index, comparator, doc_ids, params)
+    edges, n_expanded, complete = _expanded_edges(
+        index, comparator, params, cluster_docs(index, comparator, doc_ids, params), doc_ids, expansion_rounds
+    )
+    find = _cluster_finder(edges, {d.doc_id: d for d in docs})
     votes = candidate_votes(index, doc_ids, params)
     texts = _texts_of(index, doc_ids)
     vote_of_pair = {(int(v["doc"]), int(v["candidate"])): float(v["votes"]) for v in votes}
@@ -355,13 +366,14 @@ def evaluate_clustering(
             others = [e for e in others if _overlaps(_span_in(e, doc.doc_id), doc.span)]
         if to_source:
             outcome = "linked"
-        elif others and doc.label == POSITIVE:
-            outcome = "linked_other"
+        elif find(doc.doc_id) == find(doc.source_id):
+            outcome = "clustered"
         else:
             outcome = "missed" if doc.label == POSITIVE else "clean"
         record = {
             "id": doc.name, "type": doc.label, "source_doc_id": doc.source_name,
             "outcome": outcome,
+            "same_cluster": outcome in ("linked", "clustered"),
             "source_votes": vote_of_pair.get((later, earlier), 0.0),
             "n_edges": len(own),
             "n_edges_to_others": len(others),
@@ -381,7 +393,62 @@ def evaluate_clustering(
                     chain["exact_start"], chain["exact_end"] = exact[side], exact[side + 1]
                 record["localisation"] = localisation(chain, doc.span)
         records.append(record)
-    return summarise_clustering(records, params), records
+    summary = summarise_clustering(records, params)
+    summary.update({"expanded_docs": n_expanded, "expansion_complete": complete})
+    return summary, records
+
+
+def _expanded_edges(
+    index: ForwardIndex,
+    comparator: FingerprintChainComparator,
+    params: ClusteringParams,
+    edges: np.ndarray,
+    done_ids: np.ndarray,
+    rounds: int,
+) -> Tuple[np.ndarray, int, bool]:
+    """``edges`` (those of ``done_ids``) plus the edges of the documents they reach,
+    then of the documents those reach, and so on for up to ``rounds`` rounds: the
+    part of the corpus clustering that connects the test documents to their
+    sources.  Returns the edges, the number of documents added and whether the
+    expansion reached every document (otherwise the clusters may be incomplete)."""
+    done = set(done_ids.tolist())
+    batches = [edges]
+    for _ in range(rounds + 1):
+        last = batches[-1]
+        new = np.array(sorted(set(np.concatenate([last["doc1"], last["doc2"]]).tolist()) - done), dtype=np.int64)
+        if not len(new) or len(batches) > rounds:
+            break
+        batches.append(cluster_docs(index, comparator, new, params))
+        done.update(new.tolist())
+    return np.concatenate(batches), len(done) - len(done_ids), not len(new)
+
+
+def _cluster_finder(edges: np.ndarray, tests: Dict[int, TestDoc]):
+    """The cluster representative of a document (a function) under the connected
+    components of ``edges``.  An edge touching a positive test document counts only
+    if it overlaps its passage: the rest of the document is padding, shared by
+    several positives when the out-of-corpus sample is reused, and not reuse."""
+    parent: Dict[int, int] = {}
+
+    def find(x: int) -> int:
+        root = x
+        while parent.get(root, root) != root:
+            root = parent[root]
+        while x != root:
+            parent[x], x = root, parent[x]
+        return root
+
+    for e in edges:
+        a, b = int(e["doc1"]), int(e["doc2"])
+        if all(_on_passage(e, tests.get(d)) for d in (a, b)):
+            ra, rb = find(a), find(b)
+            if ra != rb:
+                parent[ra] = rb
+    return find
+
+
+def _on_passage(edge, doc: Optional[TestDoc]) -> bool:
+    return doc is None or doc.span is None or _overlaps(_span_in(edge, doc.doc_id), doc.span)
 
 
 def _span_in(edge, doc_id: int) -> Tuple[int, int]:
@@ -408,12 +475,13 @@ def summarise_clustering(records: Sequence[dict], params: ClusteringParams) -> D
     summary: Dict[str, Any] = {
         "n_positives": len(pos),
         "n_negatives": len(neg),
+        "recall": _rate(sum(r["same_cluster"] for r in pos), len(pos)),
         "linked": _rate(sum(r["outcome"] == "linked" for r in pos), len(pos)),
-        "linked_other": _rate(sum(r["outcome"] == "linked_other" for r in pos), len(pos)),
+        "clustered": _rate(sum(r["outcome"] == "clustered" for r in pos), len(pos)),
         "missed": _rate(sum(r["outcome"] == "missed" for r in pos), len(pos)),
-        "false_positive_rate": _rate(sum(r["outcome"] == "linked" for r in neg), len(neg)),
+        "false_positive_rate": _rate(sum(r["same_cluster"] for r in neg), len(neg)),
         "source_was_candidate": _rate(len(candidates), len(pos)),
-        "linked_given_candidate": _rate(sum(r["outcome"] == "linked" for r in candidates), len(candidates)),
+        "recall_given_candidate": _rate(sum(r["same_cluster"] for r in candidates), len(candidates)),
         "negatives_source_was_candidate": _rate(sum(r["source_votes"] >= params.min_votes for r in neg), len(neg)),
         "edges_to_others_per_doc": float(np.mean([r["n_edges_to_others"] for r in records])) if records else None,
     }
@@ -457,6 +525,7 @@ def evaluate(
         }
         records: Dict[str, List[dict]] = {}
         comparator = params.comparator(index)
+        summary["avg_chars_per_word"] = comparator.avg_chars_per_word
         if "pairs" in levels:
             summary["pairs"], records["pairs"] = evaluate_pairs(index, docs, params, prepared, comparator)
         if "clustering" in levels:
@@ -511,11 +580,17 @@ def format_summary(summary: Dict[str, Any]) -> str:
     clus = summary.get("clustering")
     if clus:
         lines.append(
-            f"Clustering: linked {_pct(clus['linked'])}, linked to another document {_pct(clus['linked_other'])}, "
-            f"missed {_pct(clus['missed'])}; FPR {_pct(clus['false_positive_rate'])}; "
-            f"source was a candidate {_pct(clus['source_was_candidate'])} (linked given candidate {_pct(clus['linked_given_candidate'])}); "
+            f"Clustering: recall {_pct(clus['recall'])} (in the cluster of their source: linked directly "
+            f"{_pct(clus['linked'])}, through other documents {_pct(clus['clustered'])}), missed {_pct(clus['missed'])}; "
+            f"FPR {_pct(clus['false_positive_rate'])}; "
+            f"source was a candidate {_pct(clus['source_was_candidate'])} (recall given candidate {_pct(clus['recall_given_candidate'])}); "
             f"edges to other documents per document {_fmt(clus['edges_to_others_per_doc'])}"
         )
+        if not clus.get("expansion_complete", True):
+            lines.append(
+                f"  clusters cut after {EXPANSION_ROUNDS} rounds of expansion ({clus['expanded_docs']} corpus documents): "
+                "recall and FPR are lower bounds"
+            )
     return "\n".join(lines)
 
 

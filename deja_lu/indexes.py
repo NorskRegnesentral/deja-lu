@@ -129,10 +129,12 @@ class ForwardIndex:
     Everything is memory-mapped, so opening an index costs no RAM beyond the two
     small block arrays.  ``df`` is exposed as an array (``index.df[entries["fp"]]``
     gathers the frequencies of a document's fingerprints); ``df_in_memory`` reads it
-    into RAM instead.
+    into RAM instead.  ``names_in_memory`` reads the document names into RAM (one
+    sequential read, the name width -- e.g. 32 bytes -- per document): looking up
+    the names of scattered ids, or the id of a name, then costs no disk read.
     """
 
-    def __init__(self, index_dir: str, df_in_memory: bool = False):
+    def __init__(self, index_dir: str, df_in_memory: bool = False, names_in_memory: bool = False):
         self.index_dir = index_dir
         self._meta, self._k, self._min_df = read_meta(index_dir)
         self._corpus_files = read_corpus_files(index_dir)
@@ -145,7 +147,9 @@ class ForwardIndex:
             raise ValueError(f"{index_dir} has no {DOC_INFOS_FILE}: an index of an older format; rebuild it")
         self._doc_infos = load(DOC_INFOS_FILE)
         check_doc_infos_dtype(self._doc_infos)
-        self._doc_names = _DocNames(self._doc_infos["name"])
+        names = self._doc_infos["name"]
+        self._doc_names = _DocNames(np.array(names) if names_in_memory else names)
+        self._avg_chars_per_word: Dict[Tuple[int, int], float] = {}
         self.df = np.load(os.path.join(index_dir, DF_FILE), mmap_mode=None if df_in_memory else "r")
         self._heads = load(HEADS_FILE)
         self._head_blocks = np.load(os.path.join(index_dir, HEAD_BLOCKS_FILE))
@@ -269,6 +273,22 @@ class ForwardIndex:
     def retrieve_doc(self, name: str) -> Dict[str, Any]:
         """Read the document ``name`` back from its corpus file (see :meth:`retrieve_docs`)."""
         return self.retrieve_docs([name])[0]
+
+    def get_avg_chars_per_word(self, nb_docs: int = 100, seed: int = 0) -> float:
+        """Average number of characters per word of the indexed texts (see
+        ``utils.avg_chars_per_word``), estimated on ``nb_docs`` documents drawn at
+        random with a fixed ``seed`` and read back from the corpus files (see
+        :meth:`retrieve_docs_by_id`); cached per ``(nb_docs, seed)``.  ``ValueError``
+        if the index did not record where its documents are."""
+        if nb_docs < 1:
+            raise ValueError("nb_docs must be at least 1")
+        key = (nb_docs, seed)
+        if key not in self._avg_chars_per_word:
+            rng = np.random.default_rng(seed)
+            doc_ids = np.sort(rng.choice(self.num_documents, size=min(nb_docs, self.num_documents), replace=False))
+            docs = self.retrieve_docs_by_id(doc_ids)
+            self._avg_chars_per_word[key] = utils.avg_chars_per_word(doc["text"] for doc in docs)
+        return self._avg_chars_per_word[key]
 
     # -------------------------------------------------------------- fingerprints
 

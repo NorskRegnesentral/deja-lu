@@ -146,15 +146,18 @@ def test_clustering_links_positives_to_their_source(setup):
     with ForwardIndex(index_dir) as index:
         docs, _ = ev.load_test_docs(test_file, index)
         summary, records = ev.evaluate_clustering(index, docs, PARAMS)
-    assert summary["false_positive_rate"] == 0.0 and summary["missed"] == 0.0
-    assert summary["linked"] + summary["linked_other"] == pytest.approx(1.0)
+    assert summary["false_positive_rate"] == 0.0 and summary["missed"] == 0.0 and summary["recall"] == 1.0
+    assert summary["linked"] + summary["clustered"] == pytest.approx(1.0)
     assert summary["source_was_candidate"] == 1.0 and summary["negatives_source_was_candidate"] == 0.0
+    assert summary["expansion_complete"]
     by_name = {r["id"]: r for r in records}
     # The two positives of src-0 and src-0 itself form a star around their smallest id:
-    # the one of the two positives that is not linked to src-0 is linked to the other.
+    # the one of the two positives that is not linked to src-0 is clustered with it
+    # through the other.
     bis, pos = by_name["src-0-bis"], by_name["src-0-pos"]
-    assert {bis["outcome"], pos["outcome"]} <= {"linked", "linked_other"}
+    assert {bis["outcome"], pos["outcome"]} <= {"linked", "clustered"}
     assert "linked" in {bis["outcome"], pos["outcome"]}
+    assert bis["same_cluster"] and pos["same_cluster"]
     for name in (f"src-{i}-pos" for i in range(1, N_SOURCES)):
         r = by_name[name]
         assert r["outcome"] == "linked" and r["n_edges_to_others"] == 0 and r["score"] > 0
@@ -163,6 +166,24 @@ def test_clustering_links_positives_to_their_source(setup):
         assert {edge["doc1"], edge["doc2"]} == {name, r["source_doc_id"]}
     for name in (f"src-{i}-neg" for i in range(N_SOURCES)):
         assert by_name[name]["outcome"] == "clean" and by_name[name]["n_edges"] == 0
+        assert not by_name[name]["same_cluster"]
+
+
+def test_padding_edges_do_not_join_clusters():
+    def doc(doc_id, source_id, span):
+        return ev.TestDoc(f"t{doc_id}", "positive", f"s{source_id}", doc_id, source_id, span)
+
+    fields = ("doc1", "doc2", "doc1_start", "doc1_end", "doc2_start", "doc2_end")
+    # Positives 10 and 11 (passages at 100:200) share padding at 0:50; 10 is linked to
+    # its source 1 through corpus document 5, 11 to its source 2 off its passage only.
+    tests = {10: doc(10, 1, (100, 200)), 11: doc(11, 2, (100, 200))}
+    edges = np.array(
+        [(10, 11, 0, 50, 0, 50), (5, 10, 0, 100, 100, 200), (1, 5, 0, 100, 0, 100), (2, 11, 0, 30, 10, 40)],
+        dtype=[(f, np.int64) for f in fields],
+    )
+    find = ev._cluster_finder(edges, tests)
+    assert find(10) == find(1) == find(5)
+    assert find(11) != find(10) and find(11) != find(2)
 
 
 def test_evaluate_writes_summary_and_records(setup, tmp_path, capsys):
