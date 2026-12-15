@@ -8,11 +8,11 @@ of their best local alignment (see ``experiments/aligner.py``).
 
 Positive test documents
     1. A passage of about ``sw_threshold`` characters (default 1000, plus a small
-       slack of 3 %) is taken from a corpus document, at sentence boundaries.
+       slack of 5 %) is taken from a corpus document, at sentence boundaries.
     2. Random surface edits are applied to it one at a time (hyphenation, boilerplate
-       insertions, switches of unicode normalisation and casing changes, which the
-       case-insensitive oracle does not even see), until the next edit
-       would bring the SW score with the original passage below ``sw_threshold``.
+       insertions, switches of unicode normalisation, Markdown formatting and casing
+       changes, which the case-insensitive oracle does not even see), until the next
+       edit would bring the SW score with the original passage below ``sw_threshold``.
        The score of the positives thus lands just above the threshold, which only
        leaves room for a handful of edits.
     3. The edited passage is padded, before and after, with text from documents that
@@ -24,9 +24,11 @@ Positive test documents
 Negative test documents
     1. A corpus document is split into chunks of at most 300 characters (at sentence
        boundaries), and the chunks are shuffled.
-    2. Every chunk is rewritten by an LLM asked to change most of the words.
+    2. Every chunk is rewritten by an LLM asked to change some of the words.
     3. If the SW score between the result and the original document is still at least
-       ``sw_threshold``, steps 1-2 are repeated on the result.
+       ``sw_threshold``, steps 1-2 are repeated on the result, the LLM being now asked
+       to change most of the words: a negative is only rewritten as heavily as needed
+       to fall below the threshold.
 
 Usage
 -----
@@ -67,10 +69,13 @@ which are written under file locks, and the first job to finish writes the merge
 file (the others then stop).
 """
 
+import html
+import html.entities
 import os
 import random
 import re
 import shutil
+import unicodedata
 from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple, Union
 
 import filelock
@@ -99,7 +104,7 @@ BOILERPLATE_SEGMENTS = [
     "Join our community forum to discuss this topic.",
     *[f"{i}/{j}" for j in range(2, 10) for i in range(1, j + 1)],
     "Next Page >",
-    *[f"Page {i} of {j}" for j in range(2, 5) for i in range(1, j + 1)],
+    *[f"Page {i} of {j}" for j in range(2, 10) for i in range(1, j + 1)],
     "Previous Page <",
     "Share this article: [Facebook] [Twitter] [LinkedIn]",
     "Advertise with us",
@@ -127,12 +132,143 @@ BOILERPLATE_SEGMENTS = [
     "See all latest stories.",
 ]
 
-REWRITE_PROMPT = """You are a helpful assistant for paraphrasing text. Your task is to take the input text and produce a new version that retains the meaning but with different words. You should change most of the words in the text.
+# Switches of normalisation applied by PositiveGenerator.switch_normalisation: regular
+# expressions and what their matches become, either a template (in which \1 is the first
+# group) or a function of the match.  Most come in pairs, one for each direction.
+NORMALISATION_SWITCHES: List[Tuple[str, Union[str, Callable[[re.Match], str]]]] = [
+    # Quotes: straight to curly, guillemets, low-high or LaTeX quotes, and back
+    (r'"(.*?)"', r"“\1”"),
+    (r"“(.*?)”", r'"\1"'),
+    (r'"(.*?)"', r"«\1»"),
+    (r"«\s?(.*?)\s?»", r'"\1"'),
+    (r'"(.*?)"', r"„\1“"),
+    (r"„(.*?)[“”]", r'"\1"'),
+    (r'"(.*?)"', r"``\1''"),
+    (r"``(.*?)''", r'"\1"'),
+    (r"'(.*?)'", r"‘\1’"),
+    (r"‘(.*?)’", r"'\1'"),
+    # Apostrophes: typographic, or an acute accent used as one
+    (r"'", "’"),
+    (r"’", "'"),
+    (r"(?<=\w)['’](?=\w)", "´"),
+    (r"(?<=\w)´(?=\w)", "'"),
+    # Dashes: em-dash, en-dash, non-breaking hyphen, minus sign
+    (r"--", "—"),
+    (r"—", "--"),
+    (r"-", "–"),
+    (r"–", "-"),
+    (r" – ", "—"),
+    (r"(?<=\w)—(?=\w)", " – "),
+    (r"(?<=\w)-(?=\w)", "\u2011"),
+    (r"[\u2010\u2011]", "-"),
+    (r"(?<!\S)-(?=\d)", "−"),
+    (r"−", "-"),
+    # Ellipses
+    (r"\.\.\.", "…"),
+    (r"…", "..."),
+    # Spaces: non-breaking, and narrow ones as thousands separators
+    (r"(?<=\S) (?=\S)", "\u00a0"),
+    (r"[\u00a0\u2009\u202f]", " "),
+    (r"(?<=\d),(?=\d{3}(?!\d))", "\u202f"),
+    (r"(?<=\d)[\u00a0\u2009\u202f](?=\d{3}(?!\d))", ","),
+    # Invisible characters: soft hyphen within a word (and zero-width space, BOM)
+    (r"(?<=[^\W\d_]{3})(?=[^\W\d_]{3})", "\u00ad"),
+    (r"[\u00ad\u200b\ufeff]", ""),
+    # Accented letters: decomposed (NFD), recomposed (NFC), or stripped of their accent
+    (r"[\u00c0-\u024f\u1e00-\u1eff]", lambda m: unicodedata.normalize("NFD", m.group())),
+    (r"\w[\u0300-\u036f]+", lambda m: unicodedata.normalize("NFC", m.group())),
+    (r"[\u00c0-\u024f\u1e00-\u1eff]", lambda m: unicodedata.normalize("NFD", m.group())[0]),
+    # Ligatures (the last three are not expanded by NFKC, and only go one way: "ae" is
+    # rarely an "æ")
+    (r"fi", "ﬁ"),
+    (r"ﬁ", "fi"),
+    (r"fl", "ﬂ"),
+    (r"ﬂ", "fl"),
+    (r"ff", "ﬀ"),
+    (r"ﬀ", "ff"),
+    (r"ffi", "ﬃ"),
+    (r"ﬃ", "ffi"),
+    (r"ffl", "ﬄ"),
+    (r"ﬄ", "ffl"),
+    (r"æ", "ae"),
+    (r"œ", "oe"),
+    (r"ß", "ss"),
+    # Symbols and their ASCII transcriptions
+    (r"\(c\)", "©"),
+    (r"©", "(c)"),
+    (r"\(r\)", "®"),
+    (r"®", "(r)"),
+    (r"\(tm\)", "™"),
+    (r"™", "(tm)"),
+    (r"\bNo\. ?(?=\d)", "№ "),
+    (r"№ ?", "No. "),
+    (r"(?<=\d) x (?=\d)", " × "),
+    (r"×", "x"),
+    (r"\+/-", "±"),
+    (r"±", "+/-"),
+    (r"<=", "≤"),
+    (r"≤", "<="),
+    (r">=", "≥"),
+    (r"≥", ">="),
+    (r"->", "→"),
+    (r"→", "->"),
+    (r"(?m)^[-*] ", "• "),
+    (r"•", "-"),
+    # Exponents and fractions
+    (r"\b([cdkm]?m)2\b", r"\1²"),
+    (r"²", "2"),
+    (r"\b([cdkm]?m)3\b", r"\1³"),
+    (r"³", "3"),
+    (r"(?<![\d/.])1/2(?![\d/])", "½"),
+    (r"(?<!\d)½", "1/2"),
+    (r"(?<![\d/.])1/4(?![\d/])", "¼"),
+    (r"(?<!\d)¼", "1/4"),
+    (r"(?<![\d/.])3/4(?![\d/])", "¾"),
+    (r"(?<!\d)¾", "3/4"),
+    # HTML entities, as left by an incomplete extraction of the text of a web page
+    (
+        r'&(?!#?\w+;)|["<>\u00a0-\u00ff–—‘’“”…™]',
+        lambda m: f"&{html.entities.codepoint2name[ord(m.group())]};",
+    ),
+    (r"'", "&#39;"),
+    (r"&#?\w+;", lambda m: html.unescape(m.group())),
+]
+
+# Markdown formatting added by PositiveGenerator.change_formatting: to a few words within
+# a sentence, or at the beginning of whole sentences put on their own lines ({i} is the
+# number of the sentence in the list).
+INLINE_FORMATS = [
+    "**{}**",
+    "__{}__",
+    "*{}*",
+    "_{}_",
+    "***{}***",
+    "~~{}~~",
+    "`{}`",
+    "[{}](#)",
+    "[{}](https://example.com)",
+]
+BLOCK_MARKERS = ["# ", "## ", "### ", "- ", "* ", "{i}. ", "> "]
+
+REWRITE_PROMPT = """You are a helpful assistant for paraphrasing text. Your task is to take the input text and produce a new version that retains the meaning but with different words. {instruction}
 
 Here is the input text:
 {text}
 
 Just output the paraphrase. DO NOT include any commentary or explanation, either before or after."""
+
+# How much of a chunk the LLM is asked to change: lightly in the first rewriting round
+# of a negative, more thoroughly in the rounds that follow, which only the documents
+# still aligned with their original go through (see NegativeGenerator).
+FIRST_ROUND_INSTRUCTION = "You should change some of the words in each sentence, but you can keep the others as they are."
+NEXT_ROUNDS_INSTRUCTION = "You should change most of the words in the text."
+
+
+def rewrite_prompt(text: str, nb_round: int) -> str:
+    """The prompt asking the LLM to rewrite a chunk of text in the given rewriting
+    round (counted from 1)."""
+    instruction = FIRST_ROUND_INSTRUCTION if nb_round <= 1 else NEXT_ROUNDS_INSTRUCTION
+    return REWRITE_PROMPT.format(instruction=instruction, text=text)
 
 
 def build_test_documents(
@@ -384,7 +520,7 @@ class PositiveGenerator:
             target_length: length (in characters) the positives are padded to (0: no
                 padding).
             slack: room left for the edits: the passage is up to slack characters
-                longer than sw_threshold (default: 3 % of sw_threshold).
+                longer than sw_threshold (default: 5 % of sw_threshold).
             used_padding_ids: ids of the documents of other_corpus already used as
                 padding by a previous run (see pad): they are left for last.
         """
@@ -392,7 +528,7 @@ class PositiveGenerator:
         self.other_corpus = corpus if other_corpus is None else other_corpus
         self.sw_threshold = sw_threshold
         self.target_length = target_length
-        self.slack = 0.03 * sw_threshold if slack is None else slack
+        self.slack = 0.05 * sw_threshold if slack is None else slack
         if self.slack <= 0:
             raise ValueError("slack must be positive")
         # Padding documents are drawn without replacement from a shuffled pool, which
@@ -411,8 +547,9 @@ class PositiveGenerator:
             self.change_casing,
             self.add_boilerplate_segment,
             self.switch_normalisation,
+            self.change_formatting,
         ]
-        self.edit_weights = np.array([0.2, 0.2, 0.2, 0.4])
+        self.edit_weights = np.array([1, 1, 1, 2, 2]) / 6
 
     def sample(self) -> Optional[dict]:
         """Generate one positive test document: a passage of a random corpus document,
@@ -656,57 +793,74 @@ class PositiveGenerator:
         return " ".join(words)
 
     def switch_normalisation(self, text: str) -> str:
-        """Switch the normalisation of some unicode characters, such as changing
-        straight quotes to curly quotes, or changing hyphens to en-dashes.
+        """Switch the normalisation of one character (or short sequence of characters,
+        or pair of quotes) of the text, such as a straight quote turned into a curly one,
+        a hyphen into an en-dash, an accented letter into its decomposed form or an
+        ampersand into an HTML entity (see NORMALISATION_SWITCHES).
 
-        Only reverse one type of character at a time.
+        The type of switch is drawn among those applicable to the text, then the place
+        where it is applied; the text is returned unchanged if there are none.
         """
-        transformations = [
-            (r'"(.*?)"', r"“\1”"),  # Straight quotes to curly quotes
-            (r"“(.*?)”", r'"\1"'),  # Curly quotes to straight quotes
-            (r"'(.*?)'", r"‘\1’"),  # Straight single quotes to curly single quotes
-            (r"‘(.*?)’", r"'\1'"),  # Curly single quotes to straight single quotes
-            (r"'", r"’"),  # ASCII apostrophe to right single quotation mark
-            (r"’", r"'"),  # Right single quotation mark to ASCII apostrophe
-            (r"--", r"—"),  # Double hyphens to em-dash
-            (r"—", r"--"),  # em-dash to double hyphens
-            (r"-", r"–"),  # Hyphens to en-dash
-            (r"–", r"-"),  # En-dash to hyphens
-            (r"\.\.\.", r"…"),  # Three dots to ellipsis
-            (r"…", r"..."),  # Ellipsis to three dots
-            (r"fi", r"ﬁ"),  # fi ligature
-            (r"ﬁ", r"fi"),  # fi ligature expanded
-            (r"fl", r"ﬂ"),  # fl ligature
-            (r"ﬂ", r"fl"),  # fl ligature expanded
-            (r"\(c\)", "©"),  # Copyright symbol
-            (r"©", "(c)"),  # Copyright symbol
-            (r"\(r\)", "®"),  # Registered trademark symbol
-            (r"®", "(r)"),  # Registered trademark symbol
-            (r"\(tm\)", "™"),  # Trademark symbol
-            (r"™", "(tm)"),  # Trademark symbol
-        ]
-
-        order = np.random.permutation(len(transformations))
-        for idx in order:
-            pattern, replacement = transformations[idx]
-            matches = list(re.finditer(pattern, text))
-            if not matches:
-                continue
-
-            match = matches[np.random.randint(len(matches))]
-            replaced = re.sub(pattern, replacement, match.group(0), count=1)
-            return text[: match.start()] + replaced + text[match.end() :]
-
+        for idx in np.random.permutation(len(NORMALISATION_SWITCHES)):
+            pattern, replacement = NORMALISATION_SWITCHES[idx]
+            switches = []
+            for match in re.finditer(pattern, text):
+                switched = replacement(match) if callable(replacement) else match.expand(replacement)
+                if switched != match.group():  # e.g. a letter without decomposed form
+                    switches.append((match.start(), match.end(), switched))
+            if switches:
+                start, end, switched = switches[np.random.randint(len(switches))]
+                return text[:start] + switched + text[end:]
         return text
+
+    def change_formatting(self, text: str, max_words: int = 4, max_sentences: int = 3) -> str:
+        """Add one piece of Markdown formatting at a random position in the text, to mimic
+        a copy of the text extracted with its formatting.  With equal probabilities:
+
+        - one to max_words consecutive words are emphasised, struck through, or turned
+          into code or a link (INLINE_FORMATS);
+        - one to max_sentences consecutive sentences are turned into a list or a
+          quotation, or a single one into a heading, on their own lines (BLOCK_MARKERS).
+
+        The text is returned unchanged if the formatting drawn has nowhere to go."""
+        if np.random.rand() < 0.5:
+            return self._format_sentences(text, max_sentences)
+
+        # Runs of words separated by single spaces, with no punctuation in between, and
+        # not next to a formatting character: the markers are thus always well placed.
+        nb_words = np.random.randint(1, max_words + 1)
+        run = rf'(?<![^\s("“‘])(?=(\w+(?: \w+){{{nb_words - 1}}})(?![^\s.,;:!?)"”’]))'
+        spans = [match.span(1) for match in re.finditer(run, text)]
+        if not spans:
+            return text
+        start, end = spans[np.random.randint(len(spans))]
+        return text[:start] + np.random.choice(INLINE_FORMATS).format(text[start:end]) + text[end:]
+
+    def _format_sentences(self, text: str, max_sentences: int) -> str:
+        """Put a few consecutive sentences of the text on their own lines, after a Markdown
+        marker (see change_formatting).  The first sentence is left alone, since the
+        padding of the passage would precede its marker on the same line."""
+        sentences = re.split(_UNIT_BOUNDARIES[0], text)
+        if len(sentences) < 2:
+            return text
+        marker = np.random.choice(BLOCK_MARKERS)
+        is_heading = marker.startswith("#")
+        nb_sentences = 1 if is_heading else np.random.randint(1, min(max_sentences, len(sentences) - 1) + 1)
+        start = np.random.randint(1, len(sentences) - nb_sentences + 1)
+        end = start + nb_sentences
+        lines = [marker.format(i=i) + sentence for i, sentence in enumerate(sentences[start:end], 1)]
+        blocks = [" ".join(sentences[:start]), "\n".join(lines), " ".join(sentences[end:])]
+        return "\n\n".join(block for block in blocks if block)
 
 
 # ============================================================ negative documents
 
 
 class Paraphraser:
-    """LLM-based rewriting of chunks of text, with a prompt asking to change most of
-    the words (REWRITE_PROMPT).  Instances are callables mapping a list of chunks to
-    the list of their rewrites, computed in a single vLLM batch."""
+    """LLM-based rewriting of chunks of text, with a prompt asking to change some of the
+    words in the first rewriting round and most of them in the next ones (see
+    rewrite_prompt).  Instances are callables mapping a list of chunks and the number of
+    the round to the list of their rewrites, computed in a single vLLM batch."""
 
     def __init__(self, llm_model: str = DEFAULT_LLM, temperature: float = 1.0):
         import vllm
@@ -725,14 +879,14 @@ class Paraphraser:
             temperature=temperature, top_p=0.8, top_k=50, max_tokens=600, n=1
         )
 
-    def __call__(self, chunks: List[str]) -> List[str]:
-        """Rewrite the chunks.  A chunk whose rewrite is implausibly short or long
-        (a sign that the model did not follow the instructions) is returned
-        unchanged."""
+    def __call__(self, chunks: List[str], nb_round: int) -> List[str]:
+        """Rewrite the chunks in the given round (counted from 1).  A chunk whose
+        rewrite is implausibly short or long (a sign that the model did not follow the
+        instructions) is returned unchanged."""
         if not chunks:
             return []
         conversations = [
-            [{"role": "user", "content": REWRITE_PROMPT.format(text=chunk)}]
+            [{"role": "user", "content": rewrite_prompt(chunk, nb_round)}]
             for chunk in chunks
         ]
         # The outputs are returned in the same order as the inputs
@@ -763,7 +917,7 @@ class NegativeGenerator:
     def __init__(
         self,
         corpus: Corpus,
-        paraphrase: Callable[[List[str]], List[str]],
+        paraphrase: Callable[[List[str], int], List[str]],
         sw_threshold: float = 100,
         chunk_size: int = 300,
         max_rounds: int = 5,
@@ -772,8 +926,9 @@ class NegativeGenerator:
 
         Args:
             corpus: corpus the documents are taken from.
-            paraphrase: function mapping a list of chunks to their rewrites (typically
-                a Paraphraser).
+            paraphrase: function mapping a list of chunks and the number of the rewriting
+                round (from 1) to the rewrites of the chunks (typically a Paraphraser,
+                which rewrites more lightly in the first round).
             sw_threshold: Smith-Waterman score the rewritten document must stay below.
             chunk_size: maximum size (in characters) of the chunks that are shuffled
                 and rewritten.
@@ -804,7 +959,7 @@ class NegativeGenerator:
         source = normalise_whitespace(doc["text"])
         text = source
         for nb_rounds in range(1, self.max_rounds + 1):
-            text = self.rewrite(text)
+            text = self.rewrite(text, nb_rounds)
             score = self.aligner.get_largest_region_score(source, text)
             print("Round %i: SW score %.1f" % (nb_rounds, score), flush=True)
             if score < self.sw_threshold:
@@ -826,14 +981,14 @@ class NegativeGenerator:
             "nb_rounds": nb_rounds,
         }
 
-    def rewrite(self, text: str) -> str:
-        """One rewriting round: split the text into chunks of at most chunk_size
-        characters (at sentence boundaries), shuffle them, and rewrite each of them with
-        the paraphrase function."""
+    def rewrite(self, text: str, nb_round: int) -> str:
+        """One rewriting round (the nb_round-th, from 1): split the text into chunks of
+        at most chunk_size characters (at sentence boundaries), shuffle them, and
+        rewrite each of them with the paraphrase function."""
         chunks = chunk_max(text, max_chunk_size=self.chunk_size)
         np.random.shuffle(chunks)
         print("Rewriting %i chunks" % len(chunks), flush=True)
-        return normalise_whitespace(" ".join(self.paraphrase(chunks)))
+        return normalise_whitespace(" ".join(self.paraphrase(chunks, nb_round)))
 
 
 # ===================================================================== text utils
@@ -1266,9 +1421,10 @@ def generate_negatives(
     and append them to output_path until it holds nb_docs lines.
 
     Each negative is a document of the sample whose chunks are shuffled and rewritten
-    by the LLM (see NegativeGenerator), in as many rounds as needed for its largest
-    Smith-Waterman alignment with the original to fall below sw_threshold.  Documents
-    already used as sources in output_path are not used again.
+    by the LLM (see NegativeGenerator), lightly in a first round, then more thoroughly
+    in as many further rounds as needed for its largest Smith-Waterman alignment with
+    the original to fall below sw_threshold.  Documents already used as sources in
+    output_path are not used again.
 
     Args:
         corpus_sample: JSONL file of corpus documents (see sample_corpus).

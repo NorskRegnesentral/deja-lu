@@ -37,8 +37,8 @@ COMPARATORS = [NbSharedFingerprintsComparator, FingerprintChainComparator]
 
 # Short enough for the 40-token passage (about ten fingerprints) to be a near
 # certain match while documents sharing nothing stay near zero: with the default
-# edit rate the model expects about 4 fingerprints for 220 characters (k = 4, w = 6).
-SHORT = 220.0
+# edit rate the model expects about 3.5 fingerprints for 125 characters (k = 4, w = 6).
+SHORT = 125.0
 # A fragment length the twins (160 tokens, about 45 fingerprints) exceed by a wide
 # margin: at about 7 characters per word (estimated from the corpus), 1000 characters
 # would ask for more k-grams than they hold.
@@ -224,7 +224,7 @@ def test_constructor_accepts_a_path_and_validates(small_dir):
 
 def test_edit_rate_sets_the_tolerance_of_the_threshold(small):
     default = FingerprintChainComparator(small)
-    assert default.edit_rate == comparators.DEFAULT_EDIT_RATE == 0.2
+    assert default.edit_rate == comparators.DEFAULT_EDIT_RATE == 0.05
     # Estimated from the corpus: pseudo-words of CHARS_PER_TOKEN - 1 characters plus a space.
     c = default.avg_chars_per_word
     assert c == pytest.approx(CHARS_PER_TOKEN, abs=0.05)
@@ -237,7 +237,7 @@ def test_edit_rate_sets_the_tolerance_of_the_threshold(small):
     assert lenient._expected_fingerprints(1000.0) == pytest.approx(expected)
     assert verbatim._expected_fingerprints(1000.0) == pytest.approx((1000.0 / c - k + 1) * 2 / (w + 1))
     fixed = FingerprintChainComparator(small, avg_chars_per_word=5.5)
-    assert fixed._expected_fingerprints(1000.0) == pytest.approx((1 - 0.2) ** k * (1000.0 / 5.5 - k + 1) * 2 / (w + 1))
+    assert fixed._expected_fingerprints(1000.0) == pytest.approx((1 - 0.05) ** k * (1000.0 / 5.5 - k + 1) * 2 / (w + 1))
     with pytest.raises(ValueError):
         FingerprintChainComparator(small, avg_chars_per_word=0.0)
     # The same raw score is less of a match under a stricter tolerance.

@@ -1,18 +1,19 @@
 """Tests of deja_lu.clusters, the reader of a clustering run, on the small synthetic
 corpus of ``test_retrieval`` (known reuse relations): the edges of a document, the
 clusters (``Cluster`` / ``Member`` objects), the exact bounds and texts, the lookup
-of a cluster by id, and the summary of a run.
+of a cluster by id, and the statistics of a run.
 """
 
 import json
 import os
+import shutil
 
 import numpy as np
 import pytest
 from test_clustering import PARAMS, index_dir  # noqa: F401  (index_dir is a fixture)
 from test_retrieval import CHARS_PER_TOKEN, PASSAGE_OFFSETS, SMALL_DOCS, UNRELATED, WINDOW, exact_token_span
 
-from deja_lu import clustering, clusters
+from deja_lu import clustering, clusters, index_builder
 from deja_lu.clustering import EDGE_DTYPE, ClusteringParams, read_edges, run_clustering
 from deja_lu.clusters import Cluster, ClusteringResults, Member
 
@@ -41,10 +42,6 @@ def test_results_read_the_run_and_its_index(results, index_dir, tmp_path):  # no
     # The names are read into memory by default, or left memory-mapped: same answers.
     with ClusteringResults.read_from_dir(results.out_dir, names_in_memory=False) as mapped:
         assert as_dicts(mapped.iter_clusters()) == as_dicts(results.iter_clusters())
-    text = results.describe()
-    assert f"{len(results.edges)} edges" in text and "largest stars" in text and "score quantiles" in text
-    n_clusters = len(list(results.iter_clusters()))
-    assert f"{n_clusters} clusters;" in text and "largest clusters: c" in text
 
 
 def test_results_edges_of_a_document(results):
@@ -136,17 +133,12 @@ def test_results_clusters_group_the_edges_by_passage(results, tmp_path):
         assert own == [c for c in objects if name in c]
         assert as_dicts(own) == [c for c in clusters if any(d["id"] == name for d in c["docs"])]
     assert results.get_clusters("solo-1") == []
-    # Written as JSONL, the clusters are what the feature extractor reads.
+    # Written as JSONL, one line per cluster.
     path = str(tmp_path / "clusters.jsonl")
     assert results.write_clusters(path) == len(clusters)
     with open(path, "rb") as f:
         rows = [json.loads(line) for line in f]
     assert rows == json.loads(json.dumps(clusters))
-    from deja_lu import feature_extractor
-
-    memberships = feature_extractor.memberships_of(feature_extractor.read_clusters(path))
-    assert set(memberships) == {d["id"].encode("utf-8") for c in clusters for d in c["docs"]}
-    assert all((start, end) != (-1, -1) for spans in memberships.values() for _, start, end in spans)
 
 
 def test_cluster_objects_and_their_members(results):
@@ -250,22 +242,24 @@ def test_results_settle_exact_bounds_and_attach_texts(results, tmp_path):
 
 def test_members_of_a_batch_are_read_once(results, monkeypatch):
     """The clusters of a batch share one grouped read of the corpus, whichever of
-    them ask for texts or exact bounds, and none when no one asks."""
+    them ask for texts, exact bounds or URLs, and none when no one asks."""
     calls = []
-    read = results._texts
+    read = results._texts_and_urls
 
     def counting(doc_ids):
         calls.append(len(doc_ids))
         return read(doc_ids)
 
-    monkeypatch.setattr(results, "_texts", counting)
+    monkeypatch.setattr(results, "_texts_and_urls", counting)
+    monkeypatch.setattr(results, "_urls", None)  # the URLs come with the texts
     for _ in results.iter_clusters():
         pass
     assert calls == []
     for c in results.iter_clusters(batch_size=10**6):  # a single batch
         c.get_members(include_texts=True)
         c.get_members(include_exact_bounds=True)
-        c.to_dict(include_exact_bounds=True, include_texts=True)
+        record = c.to_dict(include_exact_bounds=True, include_texts=True, include_url=True)
+        assert all(d["url"] is None for d in record["docs"])  # this corpus has no URLs
     assert len(calls) == 1
     calls.clear()
     n_batches = len(list(results._doc1_batches(1)))
@@ -288,6 +282,35 @@ def reference_cluster_bounds(edges):
     return bounds
 
 
+def test_features_of_the_members(index_dir, tmp_path, monkeypatch):  # noqa: F811
+    out = str(tmp_path / "edges")
+    run_clustering(index_dir, out, PARAMS, n_workers=1)
+    with ClusteringResults.read_from_dir(out) as results:
+        with pytest.raises(FileNotFoundError, match="no document features"):
+            results.get_doc_feats(["orig"])
+        results.add_feats(pub_date=False, n_workers=1)
+        assert [f["id"] for f in results.get_doc_feats(["twin", "orig"])] == ["twin", "orig"]
+        with pytest.raises(KeyError):
+            results.get_doc_feats(["solo-1"])  # in no cluster
+        assert results.doc_feats.doc_ids.tolist() == np.flatnonzero(results.clusters_per_doc()).tolist()
+
+        # The features of the members of a cluster, read once per batch.
+        calls = []
+        read = results.doc_feats.get
+        monkeypatch.setattr(results.doc_feats, "get", lambda doc_ids: calls.append(1) or read(doc_ids))
+        for cluster in results.iter_clusters():
+            assert all(m.feats is None for m in cluster.get_members())
+            for m in cluster.get_members(include_texts=True, include_feats=True):
+                assert m.feats["id"] == m.name and m.feats["n_chars"] == len(m.text)
+                assert m.to_dict()["feats"] == m.feats
+        assert len(calls) == 1
+
+        path = str(tmp_path / "clusters.jsonl")
+        assert results.write_clusters(path, include_feats=True) == len(list(results.iter_clusters()))
+        with open(path, "rb") as f:
+            assert all(d["feats"]["id"] == d["id"] for line in f for d in json.loads(line)["docs"])
+
+
 def test_cluster_bounds_match_the_reference():
     rng = np.random.default_rng(0)
     for n in (0, 1, 2, 10, 1000):
@@ -308,18 +331,116 @@ def test_cluster_bounds_match_the_reference():
     assert list(zip(starts.tolist(), ends.tolist())) == reference_cluster_bounds(edges) == [(0, 2), (2, 3)]
 
 
+def reference_statistics(edges, n_docs):
+    """The statistics of edges sorted by ``(doc1, doc1_start, doc2)``, the slow and
+    obvious way: ``(cluster table rows, clusters per document, reused characters per
+    document)``."""
+    table, memberships, chars = [], [set() for _ in range(n_docs)], [set() for _ in range(n_docs)]
+    for a, b in reference_cluster_bounds(edges):
+        rep, docs = int(edges["doc1"][a]), {int(d) for d in edges["doc2"][a:b]}
+        table.append((rep, int(edges["doc1_start"][a]), int(edges["doc1_end"][a:b].max()), b - a, len(docs) + 1, float(edges["score"][a:b].max())))
+        for d in docs | {rep}:
+            memberships[d].add(a)
+    for e in edges:
+        for side in ("doc1", "doc2"):
+            chars[int(e[side])].update(range(int(e[f"{side}_start"]), int(e[f"{side}_end"])))
+    return table, [len(m) for m in memberships], [len(c) for c in chars]
+
+
+def test_statistics_of_the_run(results):
+    table, per_doc, reused = reference_statistics(results.edges, len(SMALL_DOCS))
+    assert results.cluster_table().dtype == clusters.CLUSTER_DTYPE and results.cluster_table().tolist() == table
+    assert results.clusters_per_doc().tolist() == per_doc and results.reused_chars().tolist() == reused
+    # They agree with the cluster objects, and with what is known of the corpus.
+    for row, c in zip(results.cluster_table(), results.iter_clusters()):
+        assert c.id == f"c{row['representative']}_{row['start']}" and c.end == row["end"] and c.score == row["score"]
+        assert row["n_edges"] == len(c.edges) and row["n_docs"] == len(set(c.member_names))
+    lengths = results.index.text_lengths()
+    for name, tokens in SMALL_DOCS:
+        d = results.index.doc_id(name)
+        assert results.clusters_per_doc()[d] == len(results.get_clusters(name)) and lengths[d] == len(" ".join(tokens))
+        assert (reused[d] == 0) == (name in UNRELATED) and reused[d] <= lengths[d]
+
+
+def test_statistics_match_the_reference_on_random_edges(results, tmp_path, monkeypatch):
+    """Overlapping passages, documents found several times in a cluster, ranges
+    without edges, batches and blocks of any size."""
+    rng = np.random.default_rng(1)
+    n_docs, n, range_size = len(SMALL_DOCS), 200, PARAMS.range_size
+    edges = np.zeros(n, dtype=EDGE_DTYPE)
+    doc2 = rng.choice([1, 2, 6, 7, 8, 9], size=n)  # no edge in the range [3, 6)
+    edges["doc1"], edges["doc2"] = rng.integers(0, doc2), doc2
+    for side in ("doc1", "doc2"):
+        edges[f"{side}_start"] = rng.integers(0, 3000, n)
+        edges[f"{side}_end"] = edges[f"{side}_start"] + rng.integers(1, 150, n)
+    edges["score"] = rng.integers(1, 50, n)
+    edges = edges[np.lexsort((edges["doc1"], edges["doc2_start"], edges["doc2"]))]
+
+    out = tmp_path / "edges"
+    out.mkdir()
+    shutil.copy(os.path.join(results.out_dir, clustering.PARAMS_FILE), out)
+    with open(out / "edges-0000.bin", "wb") as f, open(out / "done-0000.jsonl", "w", encoding="utf-8") as done:
+        for r in (0, 2, 3):  # the range 1 is missing: a partial run
+            records = edges[edges["doc2"] // range_size == r]
+            done.write(json.dumps({"range": r, "offset": f.tell(), "n_edges": len(records)}) + "\n")
+            f.write(records.tobytes())
+
+    def run_here(n_workers, fn, tasks, unit, on_result=None):  # index_builder._run_pool without the processes
+        done = [fn(task) for task in tasks]
+        for k, result in enumerate(done if on_result else []):
+            on_result(k, result)
+        return done
+
+    monkeypatch.setattr(index_builder, "_run_pool", run_here)
+    expected = None
+    for block_size in (1, 2, 4, 1024):  # of the coarse index of the sorted edges: smaller and larger than the ranges
+        clustering.sort_edges(str(out), n_workers=1, block_size=block_size)
+        with ClusteringResults.read_from_dir(str(out)) as random_results:
+            expected = expected or reference_statistics(random_results.edges, n_docs)
+            for batch in (1, 7, 10**6):
+                monkeypatch.setattr(clusters, "STATS_BATCH", batch)
+                assert random_results.cluster_table().tolist() == expected[0]
+                assert random_results.clusters_per_doc().tolist() == expected[1]
+            assert random_results.reused_chars().tolist() == expected[2]
+    table, per_doc, _ = expected
+    assert any(row[4] < row[3] + 1 for row in table)  # some document is several times in a cluster
+    assert sum(per_doc) == sum(row[4] for row in table)
+
+
+def test_sample_clusters(results, monkeypatch):
+    every = list(results.iter_clusters())
+    with pytest.raises(ValueError):
+        results.sample_clusters(0)
+    assert results.sample_clusters(len(every)) == results.sample_clusters(10**6) == every
+    seen = set()
+    for seed in range(20):
+        sample = results.sample_clusters(2, seed=seed)
+        assert len(sample) == 2 and sample == [c for c in every if c in sample]  # distinct, in the order of the run
+        assert sample == results.sample_clusters(2, seed=seed)
+        seen |= {c.id for c in sample}
+    assert seen == {c.id for c in every}
+    # The members are those of the run, their texts read once for the whole sample.
+    calls = []
+    read = results._texts
+    monkeypatch.setattr(results, "_texts", lambda doc_ids: calls.append(1) or read(doc_ids))
+    options = dict(include_exact_bounds=True, include_texts=True)
+    sample = results.sample_clusters(2)
+    dicts = as_dicts(sample, **options)
+    assert len(calls) == 1
+    assert dicts == [c.to_dict(**options) for c in every if c in sample]
+
+
 def test_results_sort_the_edges_when_missing_or_out_of_date(index_dir, tmp_path):  # noqa: F811
     out = str(tmp_path / "edges")
     run_clustering(index_dir, out, PARAMS, n_workers=1)
     with ClusteringResults.read_from_dir(out) as results:
         before = as_dicts(results.iter_clusters())
-        text = results.describe()
     # Missing: written on first use.
     for name in (clustering.SORTED_FILE, clustering.SORTED_BOUNDS_FILE, clustering.SORTED_META_FILE):
         os.remove(os.path.join(out, name))
     assert not clustering.sorted_up_to_date(out)
     with ClusteringResults.read_from_dir(out) as results:
-        assert as_dicts(results.iter_clusters()) == before and results.describe() == text
+        assert as_dicts(results.iter_clusters()) == before
     assert clustering.sorted_up_to_date(out)
     # Out of date: a range dropped from a manifest (the copy is made from the ranges listed).
     done_path = os.path.join(out, "done-0000.jsonl")
@@ -349,5 +470,7 @@ def test_results_of_a_run_without_edges(index_dir, tmp_path):  # noqa: F811
         assert results.get_edges(name) == [] and results.get_clusters(name) == []
         with pytest.raises(KeyError):
             results.get_cluster(f"c{results.index.doc_id(name)}_0")
-        assert results.describe().endswith(": no edges.")
+        assert len(results.cluster_table()) == 0 and results.sample_clusters(5) == []
+        for per_doc in (results.clusters_per_doc(), results.reused_chars()):
+            assert per_doc.tolist() == [0] * len(SMALL_DOCS)
         assert results.write_clusters(str(tmp_path / "clusters.jsonl")) == 0

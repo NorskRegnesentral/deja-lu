@@ -3,6 +3,7 @@ LLM: the rewriting function of the negatives is replaced by stubs."""
 
 import os
 import random
+import re
 import sys
 
 import numpy as np
@@ -107,11 +108,11 @@ def test_sample_out_of_corpus_reads_again_without_replacement(tmp_path):
 # ------------------------------------------------------------------ negatives
 
 
-def identity(chunks):
+def identity(chunks, nb_round):
     return list(chunks)
 
 
-def unrelated(chunks):
+def unrelated(chunks, nb_round):
     return [f"{i:05d} 00000 11111 22222" for i in range(len(chunks))]
 
 
@@ -119,13 +120,13 @@ def test_negative_rewrite_shuffles_and_rewrites():
     corpus = make_corpus(1, 20)
     calls = []
 
-    def recording(chunks):
+    def recording(chunks, nb_round):
         calls.append(list(chunks))
-        return identity(chunks)
+        return identity(chunks, nb_round)
 
     gen = testdocs.NegativeGenerator(corpus, paraphrase=recording, sw_threshold=15, chunk_size=60)
     text = corpus.data[0]["text"]
-    rewritten = gen.rewrite(text)
+    rewritten = gen.rewrite(text, 1)
     assert len(calls) == 1 and calls[0] != testdocs.chunk_max(text, 60)  # shuffled
     assert sorted(calls[0]) == sorted(testdocs.chunk_max(text, 60))
     assert rewritten != text and sorted(rewritten.split()) == sorted(text.split())
@@ -147,17 +148,30 @@ def test_negative_sample_stops_below_threshold():
 
 def test_negative_sample_gives_up_after_max_rounds():
     corpus = make_corpus(1, 20)
-    calls = []
+    rounds = []
 
-    def recording(chunks):
-        calls.append(1)
-        return identity(chunks)
+    def recording(chunks, nb_round):
+        rounds.append(nb_round)
+        return identity(chunks, nb_round)
 
     # Shuffled but unchanged sentences of 25+ characters always align above 15
     gen = testdocs.NegativeGenerator(corpus, paraphrase=recording, sw_threshold=15, chunk_size=60, max_rounds=3)
     with pytest.raises(RuntimeError, match="giving up"):
         gen.sample()
-    assert len(calls) == 3
+    assert rounds == [1, 2, 3]  # the paraphrase function is told the round
+
+
+def test_first_round_prompt_is_lighter_than_the_next_ones():
+    first, second, third = (testdocs.rewrite_prompt("Some {text}.", nb_round) for nb_round in (1, 2, 3))
+    assert testdocs.FIRST_ROUND_INSTRUCTION in first and testdocs.NEXT_ROUNDS_INSTRUCTION not in first
+    assert testdocs.NEXT_ROUNDS_INSTRUCTION in second and testdocs.FIRST_ROUND_INSTRUCTION not in second
+    assert second == third
+    assert all("Some {text}." in prompt for prompt in (first, second))
+
+
+def test_default_slack_is_five_percent():
+    gen = testdocs.PositiveGenerator(make_corpus(2, 60), sw_threshold=300)
+    assert gen.slack == pytest.approx(15)
 
 
 # ------------------------------------------------------------------ positives
@@ -206,6 +220,65 @@ def test_casing_edits_are_never_favoured_and_free_for_the_oracle(positive_genera
     # The regions keep the offsets of the original texts, whatever the case.
     region = aligner.run("xx " + text.upper(), text).regions[0]
     assert (region["start1"], region["end1"], region["start2"], region["end2"]) == (3, 3 + len(text), 0, len(text))
+
+
+@pytest.mark.parametrize(
+    "text, switched",
+    [
+        ('"ab"', "“ab”"),
+        ('"ab"', "«ab»"),
+        ("«ab»", '"ab"'),
+        ("a-b", "a\N{NON-BREAKING HYPHEN}b"),
+        ("a b", "a\N{NO-BREAK SPACE}b"),
+        ("a\N{NARROW NO-BREAK SPACE}b", "a b"),
+        ("1,000", "1\N{NARROW NO-BREAK SPACE}000"),
+        ("abcdef", "abc\N{SOFT HYPHEN}def"),
+        ("abc\N{SOFT HYPHEN}def", "abcdef"),
+        ("\N{LATIN SMALL LETTER E WITH ACUTE}", "e\N{COMBINING ACUTE ACCENT}"),
+        ("e\N{COMBINING ACUTE ACCENT}", "\N{LATIN SMALL LETTER E WITH ACUTE}"),
+        ("\N{LATIN SMALL LETTER E WITH ACUTE}", "e"),
+        ("\N{LATIN SMALL LETTER E WITH ACUTE}", "&eacute;"),
+        ("A & B", "A &amp; B"),
+        ("A &amp; B", "A & B"),
+        ("a <= b", "a ≤ b"),
+        ("5 km2", "5 km²"),
+        ("1/2", "½"),
+        ("½", "1/2"),
+    ],
+)
+def test_switch_normalisation(positive_generator, text, switched):
+    assert switched in {positive_generator.switch_normalisation(text) for _ in range(300)}
+
+
+def test_switch_normalisation_changes_the_text_whenever_it_can(positive_generator):
+    # A letter without decomposed form is not a switch: another one is applied instead.
+    assert all(positive_generator.switch_normalisation("ø b") != "ø b" for _ in range(100))
+    assert positive_generator.switch_normalisation("ab") == "ab"
+
+
+def test_change_formatting_only_adds_markdown(positive_generator):
+    text = positive_generator.select_passage(positive_generator.corpus.data[0]["text"])
+    formatted = {positive_generator.change_formatting(text) for _ in range(500)} - {text}
+    for marker in testdocs.BLOCK_MARKERS:
+        assert any("\n\n" + marker.format(i=1) in f for f in formatted)
+    for inline_format in testdocs.INLINE_FORMATS:
+        before, after = inline_format.split("{}")
+        assert any(before in f and after in f for f in formatted)
+
+    words = re.findall("[A-Za-z]+", text)
+    full_score = positive_generator.aligner.get_largest_region_score(text, text)
+    for f in formatted:
+        assert re.findall("[A-Za-z]+", f.replace("https://example.com", "")) == words
+    for f in sorted(formatted)[:20]:  # the oracle sees the formatting, at a limited cost
+        assert full_score - 30 < positive_generator.aligner.get_largest_region_score(text, f) < full_score
+
+
+def test_change_formatting_leaves_texts_without_room_alone(positive_generator):
+    assert all(positive_generator.change_formatting("") == "" for _ in range(20))
+    # A single sentence is never put on its own line, but its words can be formatted.
+    formatted = {positive_generator.change_formatting("Alpha bravo.") for _ in range(100)}
+    assert "Alpha bravo." in formatted and len(formatted) > 1
+    assert not any("\n" in f for f in formatted)
 
 
 def test_lowercase_codepoints_preserves_length():

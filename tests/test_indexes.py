@@ -8,7 +8,7 @@ import shutil
 import numpy as np
 import pytest
 
-from deja_lu import winnower
+from deja_lu import indexes, winnower
 from deja_lu.indexes import (
     DOC_ID_DTYPE,
     DOC_INFOS_FILE,
@@ -212,6 +212,51 @@ def test_doc_locations(tmp_path):
         ForwardIndex.save(str(tmp_path / "bad"), **_arrays(), doc_locations=locations, corpus_files=[])
     with pytest.raises(ValueError, match="one record per document"):
         ForwardIndex.save(str(tmp_path / "bad"), **_arrays(), doc_locations=locations[:2], corpus_files=[str(corpus)])
+
+
+def test_retrieve_docs_with_all_fields(tmp_path):
+    """The fields dropped by utils.normalise_json are kept on request."""
+    docs = [{"id": name, "text": f"text of {name}", "u": "http://example.org", "doc_scores": [1], "web-register": {"NA": 0.5}} for name in NAMES]
+    lines = [json.dumps(doc).encode() for doc in docs]
+    (tmp_path / "corpus.jsonl").write_bytes(b"".join(line + b"\n" for line in lines))
+    locations = np.empty(len(NAMES), dtype=LOCATION_DTYPE)
+    locations["file"], locations["length"] = 0, [len(line) for line in lines]
+    locations["offset"] = np.cumsum([0] + [len(line) + 1 for line in lines[:-1]])
+    ForwardIndex.save(str(tmp_path / "index"), **_arrays(), doc_locations=locations, corpus_files=[str(tmp_path / "corpus.jsonl")])
+    with ForwardIndex(str(tmp_path / "index")) as index:
+        ids = range(len(NAMES))
+        assert index.retrieve_docs_by_id(ids, all_fields=True) == docs
+        assert index.retrieve_docs_by_id(ids) == [{k: doc[k] for k in ("id", "text", "u")} for doc in docs]
+
+
+def test_text_lengths(tmp_path, monkeypatch):
+    """Lengths in characters (not bytes, nor those of the JSON lines), for every
+    document or for some in any order, whatever the chunks they are read in."""
+    texts = dict(zip(NAMES, ["kort", "blåbærsyltetøy \"på\" brød", ""]))
+    corpora = [tmp_path / "a.jsonl", tmp_path / "b.jsonl"]
+    files = [1, 0, 1]  # the order of the corpus is not that of the ids
+    locations = np.empty(len(NAMES), dtype=LOCATION_DTYPE)
+    contents = [b"", b""]
+    for d, name in reversed(list(enumerate(NAMES))):
+        line = json.dumps({"id": name, "text": texts[name], "url": "http://example.org"}).encode()
+        locations[d] = (files[d], len(contents[files[d]]), len(line))
+        contents[files[d]] += line + b"\n"
+    for path, content in zip(corpora, contents):
+        path.write_bytes(content)
+    expected = [len(texts[name]) for name in NAMES]
+    ForwardIndex.save(str(tmp_path / "index"), **_arrays(), doc_locations=locations, corpus_files=[str(c) for c in corpora])
+    with ForwardIndex(str(tmp_path / "index")) as index:
+        for chunk in (1, 2, 4096):
+            monkeypatch.setattr(indexes, "TEXT_CHUNK", chunk)
+            assert index.text_lengths().tolist() == expected
+            assert index.text_lengths([2, 0, 1, 2]).tolist() == [expected[d] for d in (2, 0, 1, 2)]
+        assert index.text_lengths([]).tolist() == []
+    locations["file"][1] = NO_FILE
+    ForwardIndex.save(str(tmp_path / "partial"), **_arrays(), doc_locations=locations, corpus_files=[str(c) for c in corpora])
+    with ForwardIndex(str(tmp_path / "partial")) as index:
+        assert index.text_lengths([2, 0]).tolist() == [expected[2], expected[0]]
+        with pytest.raises(ValueError, match="did not record"):
+            index.text_lengths()
 
 
 def test_save_rejects_names_out_of_id_order(tmp_path):

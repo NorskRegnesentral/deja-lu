@@ -193,12 +193,13 @@ def json_line_reader(
 
 
 def normalise_json(
-    data: dict, text_field: Optional[str] = None, id_field: Optional[str] = None
+    data: dict, text_field: Optional[str] = None, id_field: Optional[str] = None, all_fields: bool = False
 ):
     """Normalise a JSON object to ensure it has the required fields and remove any
     unnecessary fields. The function checks for the presence of specified text and ID
     fields, and if they are not provided, it attempts to find common alternatives. It also
-    removes any fields that are not relevant for further processing."""
+    removes any fields that are not relevant for further processing, unless
+    ``all_fields`` is set."""
 
     if text_field is not None and text_field not in data:
         raise ValueError(f"Missing required field '{text_field}' in JSON object")
@@ -229,6 +230,8 @@ def normalise_json(
         data["id"] = data[id_field]
         del data[id_field]
 
+    if all_fields:
+        return data
     data = {
         k: v
         for k, v in data.items()

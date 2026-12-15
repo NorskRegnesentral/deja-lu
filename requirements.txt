@@ -18,7 +18,7 @@ zstandard
 # Source features in deja_lu/feature_extractor.py (extra: features):
 #   htmldate      publication dates
 #   fasttext      OpenLID-v3 language identification (or fasttext-wheel)
-#   tldextract    registered domains for the web graph
+#   tldextract    registered domains
 #
 # Alignment visualisation in findmytext/oracle.py (not an extra; install manually):
 #   ipython

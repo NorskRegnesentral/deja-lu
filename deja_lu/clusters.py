@@ -4,30 +4,49 @@ its clusters, with the index the run was made from.
 ::
 
     with ClusteringResults.read_from_dir("my_edges") as results:
-        print(results.describe())
+        n_clusters = results.clusters_per_doc()            # by doc id: statistics of the run, as arrays
         edges = results.get_edges("some-document")        # its edges, as doc1 or doc2 (dicts)
         for cluster in results.get_clusters("some-document"):  # the passages it shares (Cluster objects)
             print(cluster, cluster.member_names)
             members = cluster.get_members(include_texts=True)  # Member objects, representative first
+            urls = [m.url for m in cluster.get_members(include_url=True)]
         for cluster in results.iter_clusters(batch_size=1000):  # every cluster, streamed from disk
             ...
-        cluster = results.get_cluster("c123_456")           # by id, e.g. from a feature record
-        results.write_clusters("clusters.jsonl")             # input of the feature extractor
+        cluster = results.get_cluster("c123_456")           # by id
+        results.write_clusters("clusters.jsonl")             # one JSON line per cluster
+
+        results.add_feats()                                  # once per run: extracts the features of its documents (a long job)
+        feats, = results.get_doc_feats(["some-document"])   # its metadata and features: {"url": ..., ...}
+        members = cluster.get_members(include_feats=True)    # idem for the members of a cluster, in Member.feats
+        frame = results.doc_feats.to_frame(["url"])          # every clustered document, as a DataFrame
 
 A **cluster** is a passage of a representative and the documents sharing it: the
 edges of one ``doc1`` whose ``doc1`` spans overlap (transitively).  A
 :class:`Cluster` holds its edges (internal ids) and its span in the representative;
-its members (:class:`Member`: name, span, score and, on request, the exact span and
-the texts) come from :meth:`Cluster.get_members`.
-
+its members (:class:`Member`: name, span, score and, on request, the exact span, the
+texts, the features and the URL of the document) come from :meth:`Cluster.get_members`.
+ 
 **Batches.**  The clusters streamed by :meth:`ClusteringResults.iter_clusters` (or
 returned together by :meth:`ClusteringResults.get_clusters`) share a batch: what
-their members need -- names, texts read back from the corpus, exact spans -- is
-computed for the whole batch the first time one of its clusters asks for it, in one
+their members need -- names, texts and URLs read back from the corpus, exact spans, features --
+is computed for the whole batch the first time one of its clusters asks for it, in one
 grouped read.  Iterating without looking at the members costs no lookup at all;
 looking at the members of every cluster costs one read per batch, not one per
 cluster.  For interactive use (only a few clusters inspected), pass a small
 ``batch_size``, e.g. 1000, so that the first texts come quickly.
+
+**Features.**  :meth:`ClusteringResults.add_feats` computes the metadata and features of
+the clustered documents (``deja_lu.feature_extractor``) and stores them with the run.
+It goes through the documents, not through the clusters: a document is often in several
+clusters, and is read and processed once, in the order of the corpus.  The clusters then
+read the stored records (``include_feats=True``).
+
+**Statistics.**  :meth:`ClusteringResults.cluster_table`, :meth:`~ClusteringResults.clusters_per_doc`
+and :meth:`~ClusteringResults.reused_chars` return arrays computed from the edges of
+the whole run, without reading any text.  What depends on the texts (e.g. the exact
+length of the passages) is computed on a random sample of clusters
+(:meth:`ClusteringResults.sample_clusters`), or on all of them in a much longer pass.
+``experiments/clustering_stats.ipynb`` is an analysis of a run built on these.
 """
 
 from __future__ import annotations
@@ -35,7 +54,7 @@ from __future__ import annotations
 import os
 import re
 from dataclasses import dataclass
-from typing import Dict, Iterator, List, Optional, Tuple
+from typing import Dict, Iterator, List, Optional, Sequence, Tuple
 
 import numpy as np
 import orjson
@@ -55,13 +74,25 @@ from .clustering import (
     read_run,
     sort_edges,
 )
-from .indexes import ForwardIndex
+from .feature_extractor import DOCS_PER_PART, DocFeatures, doc_url, write_doc_feats
+from .indexes import DOC_ID_DTYPE, TEXT_CHUNK, ForwardIndex
 
 # The exact spans of an edge's passage, settled against the texts (utils.exact_bounds).
 EXACT_DTYPE = np.dtype([(f"{side}_exact_{bound}", np.uint32) for side in ("doc1", "doc2") for bound in ("start", "end")])
 EXACT_FIELDS = EXACT_DTYPE.names
 TEXT_FIELDS = ("doc1_text", "doc2_text", "doc1_passage", "doc2_passage")
-DESCRIBE_SAMPLE = 10_000_000  # edges at most behind the quantiles of ClusteringResults.describe
+# A cluster in the table of a run (ClusteringResults.cluster_table).
+CLUSTER_DTYPE = np.dtype(
+    [
+        ("representative", DOC_ID_DTYPE),
+        ("start", np.uint32),
+        ("end", np.uint32),
+        ("n_edges", np.uint32),
+        ("n_docs", np.uint32),  # distinct documents, representative included
+        ("score", np.float32),
+    ]
+)
+STATS_BATCH = 1_000_000  # edges read together by the statistics of a run
 CLUSTER_ID = re.compile(r"c(\d+)_(\d+)")
 
 
@@ -75,9 +106,11 @@ class Member:
     """A document of a cluster: its ``name``, the span ``[start, end)`` of the
     passage in it (recorded: from the first matched k-gram to the start of the last
     one), the ``score`` of its edge (the representative gets the largest of the
-    cluster).  ``exact_start`` / ``exact_end`` (the exact span) and ``text`` /
-    ``passage`` are set when asked for (:meth:`Cluster.get_members`); the passage
-    is cut at the exact span when it was asked for, at the recorded one otherwise."""
+    cluster).  ``exact_start`` / ``exact_end`` (the exact span), ``text`` /
+    ``passage``, ``feats`` (the record of the document, see
+    ``feature_extractor.DocFeatures``) and ``url`` (None also for a document without
+    one) are set when asked for (:meth:`Cluster.get_members`); the passage is cut at
+    the exact span when it was asked for, at the recorded one otherwise."""
 
     name: str
     start: int
@@ -88,6 +121,8 @@ class Member:
     exact_end: Optional[int] = None
     text: Optional[str] = None
     passage: Optional[str] = None
+    feats: Optional[dict] = None
+    url: Optional[str] = None
 
     def to_dict(self) -> dict:
         """The member as an entry of the ``docs`` of a cluster record (see
@@ -98,6 +133,10 @@ class Member:
             d["exact_start"], d["exact_end"] = self.exact_start, self.exact_end
         if self.text is not None:
             d["text"], d["passage"] = self.text, self.passage
+        if self.feats is not None:
+            d["feats"] = self.feats
+        if self.url is not None:
+            d["url"] = self.url
         return d
 
 
@@ -153,18 +192,27 @@ class Cluster:
     def __repr__(self) -> str:
         return f"Cluster({self.id}: {self.representative} [{self.start}, {self.end}), {self.size} documents)"
 
-    def get_members(self, include_exact_bounds: bool = False, include_texts: bool = False) -> List[Member]:
+    def get_members(
+        self, include_exact_bounds: bool = False, include_texts: bool = False, include_feats: bool = False, include_url: bool = False
+    ) -> List[Member]:
         """The documents of the cluster, representative first, then the others by
         ``(start in the representative, id)``.  ``include_exact_bounds`` settles the
         exact span of the passage in every document (``utils.exact_bounds``: token by
         token in lock-step in the two texts, up to the first difference; the
         representative's covers those of all its edges); ``include_texts`` adds the
         texts and the passages.  Both read the documents back from the corpus, for the
-        whole batch of the cluster at once (see the module docstring)."""
+        whole batch of the cluster at once (see the module docstring).
+        ``include_feats`` adds the features of the documents, read likewise from the
+        directory of the run, where they must have been extracted
+        (:meth:`ClusteringResults.add_feats`).  ``include_url`` adds the URLs of the
+        documents, which need no extraction: they are read from the corpus, unless the
+        texts or the features have been."""
         edges, batch = self.edges, self._batch
         names = batch.member_names()[self._a : self._b]
         exact = batch.exact()[self._a : self._b] if include_exact_bounds else None
         texts = batch.texts() if include_texts else None
+        feats = batch.feats() if include_feats else None
+        urls = batch.urls() if include_url else None  # last: found in what the others have read
         spans = [(self.start, self.end)] + list(zip(edges["doc2_start"].tolist(), edges["doc2_end"].tolist()))
         exact_spans: List[Tuple[Optional[int], Optional[int]]] = [(None, None)] * len(spans)
         if exact is not None:
@@ -177,15 +225,26 @@ class Cluster:
             if texts is not None:
                 text = texts[doc_id]
                 passage = text[xs:xe] if exact is not None else text[s:e]
-            members.append(Member(name, s, e, score, k == 0, xs, xe, text, passage))
+            members.append(
+                Member(
+                    name, s, e, score, k == 0, xs, xe, text, passage,
+                    feats=feats[doc_id] if feats is not None else None, url=urls[doc_id] if urls is not None else None,
+                )
+            )
         return members
 
-    def to_dict(self, include_exact_bounds: bool = False, include_texts: bool = False) -> dict:
+    def to_dict(
+        self, include_exact_bounds: bool = False, include_texts: bool = False, include_feats: bool = False, include_url: bool = False
+    ) -> dict:
         """The cluster as a JSON-able record ``{"id", "representative", "start",
         "end", "docs": [...]}``, ``docs`` being its members (:meth:`Member.to_dict`,
-        options as in :meth:`get_members`): the input format of
-        ``deja_lu.feature_extractor`` (see :meth:`ClusteringResults.write_clusters`)."""
-        docs = [m.to_dict() for m in self.get_members(include_exact_bounds, include_texts)]
+        options as in :meth:`get_members`; with ``include_url``, the ``url`` of a
+        document without one is None)."""
+        members = self.get_members(include_exact_bounds, include_texts, include_feats, include_url)
+        docs = [m.to_dict() for m in members]
+        if include_url:
+            for doc, m in zip(docs, members):
+                doc["url"] = m.url
         return {"id": self.id, "representative": self.representative, "start": self.start, "end": self.end, "docs": docs}
 
 
@@ -204,9 +263,15 @@ class _Batch:
         self._member_names: Optional[List[str]] = None
         self._texts: Optional[Dict[int, str]] = None
         self._exact: Optional[np.ndarray] = None
+        self._feats: Optional[Dict[int, dict]] = None
+        self._urls: Optional[Dict[int, Optional[str]]] = None
 
     def clusters(self) -> List[Cluster]:
         return [Cluster(self, i) for i in range(len(self.starts))]
+
+    def doc_ids(self) -> np.ndarray:
+        """The internal ids, increasing, of the documents of the batch."""
+        return np.unique(np.concatenate([self.edges["doc1"], self.edges["doc2"]]))
 
     def representative_names(self) -> List[str]:
         if self._representative_names is None:
@@ -220,13 +285,29 @@ class _Batch:
 
     def texts(self) -> Dict[int, str]:
         if self._texts is None:
-            self._texts = self.results._texts(np.concatenate([self.edges["doc1"], self.edges["doc2"]]))
+            self._texts, self._urls = self.results._texts_and_urls(self.doc_ids())
         return self._texts
 
     def exact(self) -> np.ndarray:
         if self._exact is None:
             self._exact = self.results._settle(self.edges, self.texts())
         return self._exact
+
+    def feats(self) -> Dict[int, dict]:
+        if self._feats is None:
+            ids = self.doc_ids().tolist()
+            self._feats = dict(zip(ids, self.results.doc_feats.get(ids)))
+        return self._feats
+
+    def urls(self) -> Dict[int, Optional[str]]:
+        """The URLs of the documents: those of their features if these have been read,
+        else from the corpus (:meth:`texts` sets them too)."""
+        if self._urls is None:
+            if self._feats is not None:
+                self._urls = {d: feats["url"] for d, feats in self._feats.items()}
+            else:
+                self._urls = self.results._urls(self.doc_ids())
+        return self._urls
 
 
 # ---------------------------------------------------------------------------
@@ -276,6 +357,7 @@ class ClusteringResults:
         self._sorted: Optional[np.ndarray] = None
         self._bounds: Optional[np.ndarray] = None
         self._block_size = DOC1_BLOCK
+        self._doc_feats: Optional[DocFeatures] = None
 
     @classmethod
     def read_from_dir(cls, out_dir: str, index_dir: Optional[str] = None, names_in_memory: bool = True) -> "ClusteringResults":
@@ -294,7 +376,7 @@ class ClusteringResults:
         return self.index.index_dir
 
     def close(self) -> None:
-        self._sorted = None
+        self._sorted = self._doc_feats = None
         self._files = _EdgeFiles()
         if self._owns_index:
             self.index.close()
@@ -416,14 +498,28 @@ class ClusteringResults:
         text}`` dictionary or None.  One grouped read of the corpus."""
         if not (include_exact_bounds or include_texts):
             return None, None
-        texts = self._texts(np.concatenate([edges["doc1"], edges["doc2"]]))
+        texts, _ = self._texts_and_urls(np.concatenate([edges["doc1"], edges["doc2"]]))
         exact = self._settle(edges, texts) if include_exact_bounds else None
         return exact, texts if include_texts else None
 
-    def _texts(self, doc_ids: np.ndarray) -> Dict[int, str]:
-        """The texts of documents, read back from the corpus in one grouped read."""
+    def _texts_and_urls(self, doc_ids: np.ndarray) -> Tuple[Dict[int, str], Dict[int, Optional[str]]]:
+        """The texts and the URLs of documents, read back from the corpus in one grouped
+        read."""
         ids = np.unique(np.asarray(doc_ids, dtype=np.int64)).tolist()
-        return {d: doc["text"] for d, doc in zip(ids, self.index.retrieve_docs_by_id(ids))}
+        docs = self.index.retrieve_docs_by_id(ids)
+        return {d: doc["text"] for d, doc in zip(ids, docs)}, {d: doc_url(doc) for d, doc in zip(ids, docs)}
+
+    def _urls(self, doc_ids: np.ndarray) -> Dict[int, Optional[str]]:
+        """The URLs of documents, read back from the corpus in its order, ``TEXT_CHUNK``
+        documents at a time, so that their texts are not held in memory together."""
+        ids = np.unique(np.asarray(doc_ids, dtype=np.int64))
+        locations = self.index.doc_locations(ids)
+        ids = ids[np.lexsort((locations["offset"], locations["file"]))]
+        urls: Dict[int, Optional[str]] = {}
+        for start in range(0, len(ids), TEXT_CHUNK):
+            chunk = ids[start : start + TEXT_CHUNK]
+            urls.update(zip(chunk.tolist(), map(doc_url, self.index.retrieve_docs_by_id(chunk))))
+        return urls
 
     @staticmethod
     def _settle(edges: np.ndarray, texts: Dict[int, str]) -> np.ndarray:
@@ -436,6 +532,56 @@ class ClusteringResults:
                 int(e["doc1_start"]), int(e["doc1_end"]), int(e["doc2_start"]), int(e["doc2_end"]),
             )
         return exact
+
+    # ---------------------------------------------------------------- features
+
+    def add_feats(
+        self,
+        lang_code: Optional[str] = None,
+        pub_date: bool = True,
+        n_workers: Optional[int] = None,
+        job: int = 0,
+        n_jobs: int = 1,
+        delete_existing: bool = False,
+        docs_per_part: int = DOCS_PER_PART,
+    ) -> None:
+        """Extract the metadata and features of every document that is in at least one
+        cluster, and store them in the directory of the run (``doc_feats/``, see
+        ``deja_lu.feature_extractor``), where :attr:`doc_feats`, :meth:`get_doc_feats`
+        and ``get_members(include_feats=True)`` read them.  To be done once per run;
+        a stopped extraction is resumed by the same call.
+
+        The features come from the fields of the corpus listed in
+        ``feature_extractor.CORPUS_FIELDS``.  Those that the corpus does not have are
+        reported in a warning, and their features are None.  ``lang_code`` (an OpenLID
+        code, e.g. ``nob_Latn``) is the language that the language features are relative
+        to: by default, the most common one in a random sample of the documents.
+        ``pub_date=False`` leaves out the publication dates (``htmldate``).
+
+        This call is job ``job`` of ``n_jobs`` identical ones, which share the
+        documents, with ``n_workers`` processes (default: the CPUs available).
+        Features made with other settings or from other edges are refused, unless
+        ``delete_existing`` removes them first (single job only)."""
+        self._doc_feats = None
+        write_doc_feats(
+            self.out_dir, self.index, self.params.range_size, lang_code=lang_code, pub_date=pub_date, n_workers=n_workers,
+            job=job, n_jobs=n_jobs, delete_existing=delete_existing, docs_per_part=docs_per_part,
+        )
+
+    @property
+    def doc_feats(self) -> DocFeatures:
+        """The metadata and features of the documents that are in at least one cluster,
+        by internal id (``feature_extractor.DocFeatures``), opened on first use.  They
+        are extracted by :meth:`add_feats`: ``FileNotFoundError`` if that was not done
+        for this run, ``ValueError`` if it is not complete or was done on other edges."""
+        if self._doc_feats is None:
+            self._doc_feats = DocFeatures(self.out_dir)
+        return self._doc_feats
+
+    def get_doc_feats(self, doc_names: Sequence[str]) -> List[dict]:
+        """The metadata and features of several documents (see :attr:`doc_feats`), in
+        the order given.  ``KeyError`` for a document that is in no cluster."""
+        return self.doc_feats.get([self.index.doc_id(name) for name in doc_names])
 
     # ---------------------------------------------------------------- clusters
 
@@ -464,9 +610,8 @@ class ClusteringResults:
         return _Batch(self, edges).clusters()
 
     def get_cluster(self, cluster_id: str) -> Cluster:
-        """The cluster of id ``c<representative id>_<start>`` (:attr:`Cluster.id`,
-        the ``cluster_id`` of the feature records).  Raises ``KeyError`` if the run
-        has no such cluster."""
+        """The cluster of id ``c<representative id>_<start>`` (:attr:`Cluster.id`).
+        Raises ``KeyError`` if the run has no such cluster."""
         match = CLUSTER_ID.fullmatch(str(cluster_id))
         if match is None:
             raise KeyError(cluster_id)
@@ -478,72 +623,97 @@ class ClusteringResults:
                 return cluster
         raise KeyError(cluster_id)
 
-    def write_clusters(self, path: str, include_exact_bounds: bool = False, include_texts: bool = False) -> int:
-        """Write every cluster as a JSON line (:meth:`Cluster.to_dict`, the input of
-        the feature extractor); returns their number.  Options: see
-        :meth:`Cluster.get_members` (the texts are read once per batch)."""
+    def write_clusters(
+        self,
+        path: str,
+        include_exact_bounds: bool = False,
+        include_texts: bool = False,
+        include_feats: bool = False,
+        include_url: bool = False,
+    ) -> int:
+        """Write every cluster as a JSON line (:meth:`Cluster.to_dict`); returns their
+        number.  Options: see :meth:`Cluster.get_members` (the texts, the features and
+        the URLs are read once per batch)."""
         count = 0
         with open(path, "wb") as f:
             for cluster in self.iter_clusters():
-                f.write(orjson.dumps(cluster.to_dict(include_exact_bounds, include_texts)) + b"\n")
+                f.write(orjson.dumps(cluster.to_dict(include_exact_bounds, include_texts, include_feats, include_url)) + b"\n")
                 count += 1
         return count
 
     # -------------------------------------------------------------- statistics
 
-    def describe(self) -> str:
-        """A readable summary of the run, from one pass over the sorted edges
-        (memory: a few bytes per document of the index and per cluster); the edge
-        quantiles come from a systematic sample of at most ``DESCRIBE_SAMPLE`` edges."""
-        n_edges, n_docs = len(self.edges), self.index.num_documents
-        lines = [f"Clustering of {self.index_dir} ({n_docs:,} documents) in {self.out_dir}"]
-        if not n_edges:
-            return lines[0] + ": no edges."
-        degree = np.zeros(n_docs, dtype=np.uint32)
-        representatives, members, scores, spans, sizes = [], [], [], [], []
-        largest: List[Tuple[int, int, int]] = []  # (size, representative id, start) of the largest clusters so far
-        step, seen = -(-n_edges // DESCRIBE_SAMPLE), 0
-        for batch in self._doc1_batches(1_000_000):
-            reps, counts = np.unique(batch["doc1"], return_counts=True)  # whole stars: a batch ends with its last representative
-            representatives.append(reps)
-            members.append(counts)
-            degree[reps] += counts.astype(np.uint32)
-            ids, counts = np.unique(batch["doc2"], return_counts=True)
-            degree[ids] += counts.astype(np.uint32)
-            starts, ends = _cluster_bounds(batch)
-            size = (ends - starts + 1).astype(np.int32)
-            sizes.append(size)
-            top = np.argsort(size)[::-1][:5]
-            largest += [(int(size[i]), int(batch["doc1"][starts[i]]), int(batch["doc1_start"][starts[i]])) for i in top]
-            largest = sorted(largest, reverse=True)[:5]
-            sample = batch[(-seen) % step :: step]
-            scores.append(sample["score"])
-            spans.append(sample["doc1_end"].astype(np.int64) - sample["doc1_start"].astype(np.int64))
-            seen += len(batch)
-        involved = degree[degree > 0]
-        representatives, members = np.concatenate(representatives), np.concatenate(members)
-        scores, spans, sizes = np.concatenate(scores), np.concatenate(spans), np.concatenate(sizes)
-        q = [0, 5, 25, 50, 75, 95, 100]
-        lines += [
-            f"{n_edges:,} edges among {len(involved):,} documents ({len(involved) / n_docs:.2%} of the index); "
-            f"{len(representatives):,} representatives",
-            f"edges per involved document: median {np.median(involved):.0f}, max {int(involved.max()):,}; "
-            f"{np.count_nonzero(members >= 10):,} representatives with >= 10 edges, {np.count_nonzero(members >= 100):,} with >= 100",
-            f"{len(sizes):,} clusters; documents per cluster, same quantiles: " + ", ".join(f"{v:.0f}" for v in np.percentile(sizes, q))
-            + f"; {np.count_nonzero(sizes >= 10):,} clusters of >= 10 documents, {np.count_nonzero(sizes >= 100):,} of >= 100",
-            "score quantiles (" + "/".join(map(str, q)) + "%): " + ", ".join(f"{v:.0f}" for v in np.percentile(scores, q)),
-            "passage length in doc1 (recorded span, chars), same quantiles: " + ", ".join(f"{v:.0f}" for v in np.percentile(spans, q)),
-        ]
-        if step > 1:
-            lines.append(f"(score and length quantiles from a systematic sample of {len(scores):,} edges)")
-        top = np.argsort(members)[::-1][:5]
-        names = self.index.doc_names(representatives[top])
-        lines.append("largest stars: " + ", ".join(f"{name} ({int(members[i]):,} edges)" for name, i in zip(names, top)))
-        names = self.index.doc_names([rep for _, rep, _ in largest])
-        lines.append(
-            "largest clusters: " + ", ".join(f"c{rep}_{start} of {name} ({size:,} documents)" for (size, rep, start), name in zip(largest, names))
-        )
-        return "\n".join(lines)
+    def cluster_table(self) -> np.ndarray:
+        """One :data:`CLUSTER_DTYPE` record per cluster, in the order of
+        :meth:`iter_clusters`: ``representative`` (internal id), ``start`` / ``end``
+        (the span in the representative), ``n_edges``, ``n_docs`` (the *distinct*
+        documents, representative included: a document in which the passage occurs
+        several times has several edges in the cluster) and ``score`` (the largest of
+        the edges).  One pass over the sorted edges; no text is read."""
+        tables = []
+        for edges in self._doc1_batches(STATS_BATCH):
+            starts, ends = _cluster_bounds(edges)
+            cluster, _ = _cluster_members(edges, starts, ends)
+            table = np.empty(len(starts), dtype=CLUSTER_DTYPE)
+            table["representative"], table["start"] = edges["doc1"][starts], edges["doc1_start"][starts]
+            table["end"] = np.maximum.reduceat(edges["doc1_end"], starts)
+            table["n_edges"] = ends - starts
+            table["n_docs"] = np.bincount(cluster, minlength=len(starts)) + 1
+            table["score"] = np.maximum.reduceat(edges["score"], starts)
+            tables.append(table)
+        return np.concatenate(tables) if tables else np.empty(0, dtype=CLUSTER_DTYPE)
+
+    def clusters_per_doc(self) -> np.ndarray:
+        """The number of clusters every document of the index belongs to, as
+        representative or member (0 for a document that shares nothing), by internal
+        id.  One pass over the sorted edges; no text is read."""
+        counts = np.zeros(self.index.num_documents, dtype=np.int64)
+        for edges in self._doc1_batches(STATS_BATCH):
+            starts, ends = _cluster_bounds(edges)
+            _, members = _cluster_members(edges, starts, ends)
+            for ids in (edges["doc1"][starts], members):
+                ids, n = np.unique(ids, return_counts=True)
+                counts[ids] += n
+        return counts
+
+    def reused_chars(self) -> np.ndarray:
+        """The number of characters of every document of the index that lie in a
+        passage shared with another document, by internal id: the union of the
+        recorded spans of its edges, as doc1 or doc2 (a recorded span stops at the
+        start of the last matched k-gram, a little short of the end of the passage).
+        Every copy of a passage counts, that of its representative included.  No text
+        is read; for the lengths of the documents, see ``ForwardIndex.text_lengths``."""
+        self._ensure_sorted()
+        n_docs, size = self.index.num_documents, self.params.range_size
+        covered = np.zeros(n_docs, dtype=np.int64)
+        for r, lo in enumerate(range(0, n_docs, size)):
+            hi = min(lo + size, n_docs)
+            first, last = (min(b, len(self._bounds) - 1) for b in (lo // self._block_size, -(-hi // self._block_size)))
+            as_doc1 = self._sorted[self._bounds[first] : self._bounds[last]]
+            as_doc1 = as_doc1[(as_doc1["doc1"] >= lo) & (as_doc1["doc1"] < hi)]  # the blocks overlap the neighbouring ranges
+            as_doc2 = self._files.view(*self._chunks[r]) if r in self._chunks else as_doc1[:0]
+            docs, starts, ends = (
+                np.concatenate([as_doc1[f"doc1{field}"], as_doc2[f"doc2{field}"]]).astype(np.int64) for field in ("", "_start", "_end")
+            )
+            covered[lo:hi] = _covered_chars(docs - lo, starts, ends, hi - lo)
+        return covered
+
+    def sample_clusters(self, n: int, seed: int = 0) -> List[Cluster]:
+        """``n`` clusters of the run drawn at random (all of them if it has fewer), in
+        the order of :meth:`iter_clusters`; the same for the same ``seed``.  They share
+        one batch: the texts of all their members are read together, and held in
+        memory, the first time one of them asks for it (see the module docstring).
+        For statistics on the texts; the first clusters of :meth:`iter_clusters` are
+        no random sample (a small id is the representative of more documents)."""
+        if n < 1:
+            raise ValueError("n must be at least 1")
+        n_edges = self.cluster_table()["n_edges"].astype(np.int64)
+        ends = np.cumsum(n_edges)  # the clusters partition the sorted edges, in order
+        chosen = np.sort(np.random.default_rng(seed).choice(len(ends), size=min(n, len(ends)), replace=False)) if len(ends) else []
+        rows = [np.arange(ends[i] - n_edges[i], ends[i]) for i in chosen]
+        # Dropping the other clusters leaves these apart (see get_clusters).
+        edges = np.array(self.edges[np.concatenate(rows)]) if rows else np.empty(0, dtype=EDGE_DTYPE)
+        return _Batch(self, edges).clusters()
 
 
 # ---------------------------------------------------------------------------
@@ -586,3 +756,32 @@ def _cluster_bounds(edges: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
     new[1:] = (doc1[1:] != doc1[:-1]) | (edges["doc1_start"][1:].astype(np.uint64) >= (running[:-1] & np.uint64(0xFFFFFFFF)))
     starts = np.flatnonzero(new)
     return starts, np.append(starts[1:], n)
+
+
+def _cluster_members(edges: np.ndarray, starts: np.ndarray, ends: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+    """The distinct ``(cluster, doc2)`` pairs of the clusters ``[starts[i], ends[i])``
+    of ``edges`` (:func:`_cluster_bounds`), as two aligned arrays sorted by cluster
+    (its index ``i``) then id: a document has several edges in a cluster when the
+    passage occurs several times in it."""
+    cluster = np.repeat(np.arange(len(starts)), ends - starts)
+    doc2 = edges["doc2"].astype(np.int64)
+    order = np.lexsort((doc2, cluster))
+    cluster, doc2 = cluster[order], doc2[order]
+    new = np.ones(len(edges), dtype=bool)
+    new[1:] = (cluster[1:] != cluster[:-1]) | (doc2[1:] != doc2[:-1])
+    return cluster[new], doc2[new]
+
+
+def _covered_chars(docs: np.ndarray, starts: np.ndarray, ends: np.ndarray, n_docs: int) -> np.ndarray:
+    """The number of characters of every document ``0 .. n_docs - 1`` covered by at
+    least one of the spans ``[starts[k], ends[k])`` of ``docs[k]`` (int64 arrays, in
+    any order).  Spans are taken by start: each adds what lies beyond the largest end
+    of those before it in its document (a running maximum over ``doc << 32 | end``,
+    as in :func:`_cluster_bounds`)."""
+    order = np.lexsort((starts, docs))
+    docs, starts, ends = docs[order], starts[order], ends[order]
+    running = np.maximum.accumulate((docs << 32) | ends)
+    covered_to = np.zeros(len(docs), dtype=np.int64)
+    covered_to[1:] = np.where(docs[1:] == docs[:-1], running[:-1] & 0xFFFFFFFF, 0)
+    added = np.maximum(ends - np.maximum(starts, covered_to), 0)
+    return np.bincount(docs, weights=added, minlength=n_docs).astype(np.int64)

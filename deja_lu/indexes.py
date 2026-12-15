@@ -103,6 +103,8 @@ FORWARD_DTYPE = np.dtype([("fp", np.uint64), ("position", np.uint32)])  # an unp
 FINGERPRINT_BLOCK = 512
 HEAD_BLOCK = 512
 
+TEXT_CHUNK = 4096  # documents read back together by ForwardIndex.text_lengths
+
 META_FILE = "meta.json"
 FINGERPRINTS_FILE = "fingerprints.npy"
 FINGERPRINT_BLOCKS_FILE = "fingerprint_blocks.npy"
@@ -255,8 +257,9 @@ class ForwardIndex:
         whose location it did not record."""
         return self.retrieve_docs_by_id([self.doc_id(name) for name in names])
 
-    def retrieve_docs_by_id(self, doc_ids: Sequence[int]) -> List[Dict[str, Any]]:
-        """:meth:`retrieve_docs` on internal document ids."""
+    def retrieve_docs_by_id(self, doc_ids: Sequence[int], all_fields: bool = False) -> List[Dict[str, Any]]:
+        """:meth:`retrieve_docs` on internal document ids.  ``all_fields`` keeps the
+        fields of the JSON lines that ``utils.normalise_json`` drops by default."""
         locations = self.doc_locations(doc_ids)
         by_file: Dict[int, List[int]] = {}
         for k, file in enumerate(locations["file"].tolist()):
@@ -267,12 +270,29 @@ class ForwardIndex:
         for file, ks in by_file.items():
             spans = [(int(locations["offset"][k]), int(locations["length"][k])) for k in ks]
             for k, line in zip(ks, utils.read_lines_at(self._corpus_files[file], spans)):
-                docs[k] = utils.normalise_json(orjson.loads(line))
+                docs[k] = utils.normalise_json(orjson.loads(line), all_fields=all_fields)
         return docs  # type: ignore[return-value]
 
     def retrieve_doc(self, name: str) -> Dict[str, Any]:
         """Read the document ``name`` back from its corpus file (see :meth:`retrieve_docs`)."""
         return self.retrieve_docs([name])[0]
+
+    def text_lengths(self, doc_ids: Optional[Sequence[int]] = None) -> np.ndarray:
+        """The lengths in characters of the texts of several doc ids (default: every
+        document, by id), read back from the corpus files (the index itself only
+        records the length of the JSONL lines, metadata included).  The documents are
+        read in the order of the corpus, ``TEXT_CHUNK`` at a time, so that the whole
+        corpus costs about one decompression and no text is kept in memory; a few
+        scattered documents cost one block decompression each.  ``ValueError`` for a
+        document whose location the index did not record."""
+        ids = np.arange(self.num_documents) if doc_ids is None else np.asarray(doc_ids, dtype=np.int64)
+        locations = self.doc_locations(ids)
+        order = np.lexsort((locations["offset"], locations["file"]))
+        lengths = np.empty(len(ids), dtype=np.int64)
+        for start in range(0, len(ids), TEXT_CHUNK):
+            chunk = order[start : start + TEXT_CHUNK]
+            lengths[chunk] = [len(doc["text"]) for doc in self.retrieve_docs_by_id(ids[chunk])]
+        return lengths
 
     def get_avg_chars_per_word(self, nb_docs: int = 100, seed: int = 0) -> float:
         """Average number of characters per word of the indexed texts (see

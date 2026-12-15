@@ -86,6 +86,9 @@ lists the ranges it was made from.  A single-job :func:`run_clustering` writes i
 once every range is done (also when it has nothing left to process, e.g. when
 resubmitted after a job array), and ``ClusteringResults`` writes it when it is
 missing or out of date.
+
+The features of the clustered documents, when they have been extracted, are in the
+``doc_feats`` subdirectory of the run (see ``deja_lu.feature_extractor``).
 """
 
 from __future__ import annotations
@@ -94,6 +97,7 @@ import argparse
 import dataclasses
 import json
 import os
+import shutil
 from dataclasses import dataclass
 from typing import Dict, Iterator, List, Optional, Sequence, Set, Tuple
 
@@ -128,6 +132,7 @@ DONE_PATTERN = "done-{job:04d}.jsonl"
 SORTED_FILE = "by_doc1.npy"
 SORTED_BOUNDS_FILE = "by_doc1_bounds.npy"
 SORTED_META_FILE = "by_doc1.json"
+DOC_FEATS_DIR = "doc_feats"  # the features of the clustered documents (deja_lu.feature_extractor)
 DOC1_BLOCK = 1024  # doc1 ids per entry of the coarse index of the sorted edges
 SORT_BYTES_PER_EDGE = 3 * EDGE_DTYPE.itemsize  # a unit of the sort, its sort keys and permutation, its sorted copy
 
@@ -143,7 +148,7 @@ class ClusteringParams:
         for a passage of ``min_fragment_length`` characters (defaults 1000, 0.5).
         ``min_fragment_length`` is also the span within which votes add up.
     edit_rate : float
-        Tolerated word-edit rate of the probability model (default 0.2; see
+        Tolerated word-edit rate of the probability model (default 0.05; see
         :class:`comparators.FingerprintChainComparator`).  With
         ``min_fragment_length`` and ``min_probability`` it sets the chain weight
         threshold.
@@ -603,6 +608,8 @@ def run_clustering(
         raise ValueError(f"job must lie in [0, {n_jobs})")
 
     if delete_existing and os.path.isdir(out_dir):
+        if os.path.isdir(os.path.join(out_dir, DOC_FEATS_DIR)):
+            shutil.rmtree(os.path.join(out_dir, DOC_FEATS_DIR))  # made from the edges removed here
         for name in os.listdir(out_dir):
             os.remove(os.path.join(out_dir, name))
     os.makedirs(out_dir, exist_ok=True)

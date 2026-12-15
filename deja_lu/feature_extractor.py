@@ -1,82 +1,149 @@
-"""Features for guessing the original *source* of a passage shared by several documents.
+"""Features and metadata of the documents of a clustering run, e.g. for guessing the
+original *source* of a passage they share.
 
-Given the clusters found by the clustering step (sets of documents sharing a
-passage), this module gathers for every cluster the evidence needed to decide which
-member is most likely the original: document-level features (length, quality
-estimates, minhash duplicate count, language scores, crawl time, publication date,
-URL shape), the authority of each member's host in the Common Crawl (CC) web graph,
-and the hyperlinks between the members' hosts.
+For every document that belongs to at least one cluster of a run (see
+``deja_lu.clustering``), one record is made from its JSON line in the corpus: its
+metadata (URL, host, crawl time, WARC file...) and features of its text and URL
+(length, quality estimates, minhash duplicate count, language scores, publication
+date...); :meth:`FeatureExtractor.extract_text_feats` lists them.  The records are
+stored once per document, whatever the number of its clusters, in the directory of the
+run::
 
-Input: a JSONL file of clusters, each with the *character* span of the passage in
-each member's text (a member may also be a bare document id: its whole text is the
-passage then)::
+    with ClusteringResults.read_from_dir("my_edges") as results:
+        results.add_feats()                                         # writes my_edges/doc_feats/
+        feats, = results.get_doc_feats(["some-document"])           # {"id": ..., "url": ..., ...}
+        frame = results.doc_feats.to_frame(["url", "crawl_ts"])     # every clustered document, by doc id
+        for cluster in results.iter_clusters():
+            urls = [m.feats["url"] for m in cluster.get_members(include_feats=True)]
 
-    {"id": "c123", "docs": [{"id": "a269c20b...", "start": 120, "end": 1850}, ...]}
-
-Output (``out_dir/feats/*.jsonl``): one record per cluster::
-
-    {"cluster_id": "c123", "lang_ok": true, "passage_lang": "nob_Latn", "passage_lang_prob": 0.99,
-     "n_docs": 2, "n_found": 2, "missing": [],
-     "docs": {"a269c20b...": {"url": ..., "host": ..., "span": [120, 1850], ..., "host_feats": {...}}, ...},
-     "links": [["a269c20b...", "..."]]}      # the host of the first links to the host of the second
-
-A cluster whose passage is not in the corpus language is written as
-``{"cluster_id": ..., "skipped": "lang", ...}``: its original is probably not in the corpus.
+What is expected of the corpus
+------------------------------
+:data:`CORPUS_FIELDS` lists the fields of the JSON lines that are read (those of the
+HPLT corpora), and the features each of them gives.  None is required: without a field,
+the features that need it are None, in records that keep the same keys.  The fields that
+no document has, in a random sample of :data:`SAMPLE_SIZE` clustered documents, are
+reported in a warning before the extraction (:func:`check_corpus_fields`).  The same
+sample gives the language of the corpus, the most common one of its documents
+(:func:`most_common_lang`), which some features are relative to.
 
 How the work is distributed
 ---------------------------
-Corpus files are zstd streams without random access, so looking up the members of
-one cluster would mean reading the whole corpus.  Instead the corpus is read
-**once**, in two phases, each split statically over ``n_jobs`` identical jobs (job
-``j`` takes the units number ``j, j + n_jobs, ...``; the jobs share ``out_dir`` and
-nothing else, e.g. a job array on a cluster, or several processes on one machine):
+The index of the run knows where the line of every document is in the corpus files
+(``ForwardIndex.doc_locations``), so only the clustered documents are read, in one
+phase:
 
-1. ``scan`` -- one unit per corpus file (``n_workers`` files at a time within a
-   job).  The file is streamed; every document that is a member of some cluster
-   yields one small record per membership in ``docs/<file>.jsonl``: its text
-   features, the span of the passage and the language identified on the passage
-   (the texts themselves are not kept).  The hosts of all the documents of the file
-   go to ``hosts/<file>.txt``, written last: that file marks the unit as done.
-2. ``assemble`` -- one unit per job.  The job reads every ``docs/*.jsonl``, keeps
-   the records of its clusters (number ``j`` modulo ``n_jobs``), groups them by
-   cluster, looks up the host features and links, and writes
-   ``feats/<j>-of-<n_jobs>.jsonl``.
+1. Every job lists the clustered documents from the edges (:func:`clustered_docs`, a
+   few seconds), sorts them by position in the corpus and cuts them into **parts** of
+   ``docs_per_part`` documents.  The jobs thus agree on the parts without talking to
+   each other.  A part is a stretch of the corpus of its own: it is read
+   sequentially, and two parts hardly ever decompress the same block.
+2. Job ``j`` of ``n_jobs`` (e.g. a SLURM job array) takes the parts ``j, j + n_jobs,
+   ...``, ``n_workers`` at a time.
 
-Every unit skips itself when its output exists (outputs are written through a
-temporary file and a rename), so a stopped run is resumed by running the same
-command again.  The number of files is ``2 * n_corpus_files + n_jobs``, whatever
-the number of clusters.  On one machine ``phase="all"`` does both phases; across
-machines run ``phase="scan"`` in every job, then ``phase="assemble"`` in every
-job (the web graph can be built from ``hosts/`` in between, see :class:`WebGraph`).
+A part whose output exists is skipped, so a stopped run is resumed by running the same
+command again.  The parts do not depend on ``n_jobs``, which may change in between.
+There is nothing to run once the jobs are done.
 
-Components: :class:`FeatureExtractor` (the feature computations and the driver),
-:class:`WebGraph` (the CC host graph reduced to the corpus hosts, built once with
-:meth:`WebGraph.build` from the release fetched by :func:`cc_download_script`),
-the corpus scanner :func:`scan_file` and the two phases :func:`scan` and :func:`assemble`.
+Files
+-----
+In the ``doc_feats`` subdirectory of the run:
+
+- ``params.json``: the settings of the extraction, the number of documents and parts,
+  and the ranges of edges the documents were listed from (features that no longer match
+  the edges of the run are refused);
+- ``part-NNNNN.jsonl.zst``: the records of a part, one JSON line per document, in the
+  order of the corpus (in the seekable layout of ``deja_lu.seekable``, which any zstd
+  tool reads);
+- ``part-NNNNN.npy``: the :data:`LOOKUP_DTYPE` array locating the record of each of its
+  documents.  Written last: it marks the part as done.
+
+Components: :class:`FeatureExtractor` (the feature computations), :func:`write_doc_feats`
+(the extraction for a run, behind ``ClusteringResults.add_feats``),
+:class:`DocFeatures` (the reader), and :class:`WebGraph`, the host graph of Common Crawl
+(CC) reduced to a set of hosts, built once with :meth:`WebGraph.build` from the release
+fetched by :func:`cc_download_script`.  The web graph is not part of the records: it
+gives the authority of a host and the links between hosts from the ``host`` of the
+records (:meth:`FeatureExtractor.extract_graph_feats`).
 """
 
 from __future__ import annotations
 
 import gzip
+import io
 import json
 import multiprocessing as mp
 import os
 import re
+import shutil
+import socket
 import sys
 import time
-from collections import defaultdict
+from collections import Counter
 from html import escape
-from typing import Any, Container, Dict, Iterable, Iterator, List, Optional, Sequence, Set, Tuple
-from urllib.parse import urlsplit
+from typing import Any, Dict, Iterable, Iterator, List, NamedTuple, Optional, Sequence, Set, Tuple
+from urllib.parse import SplitResult, urlsplit
 
 import numpy as np
 import orjson
 
-from . import utils
+from . import index_builder, indexes, seekable, utils
+from .clustering import DOC_FEATS_DIR, _chunks, completed_ranges, iter_edges
+from .indexes import DOC_ID_DTYPE, LOCATION_DTYPE, NO_FILE, ForwardIndex
 
 CC_RELEASE = "cc-main-2025-oct-nov-dec"
 CC_BASE_URL = "https://data.commoncrawl.org/projects/hyperlinkgraph"
+WEBGRAPH_FILE = "webgraph.npz"
 CORPUS_SUFFIXES = (".jsonl.zst", ".jsonl.gz", ".jsonl")
+
+FEATS_PARAMS_FILE = "params.json"
+FEATS_FORMAT = 1  # layout of doc_feats/; bumped when it or the fields of the records change
+DOCS_PER_PART = 10_000
+SAMPLE_SIZE = 1000  # documents looked at before an extraction: language and fields of the corpus
+# Where the record of a document is in the decompressed .jsonl.zst file of its part.
+LOOKUP_DTYPE = np.dtype([("doc", DOC_ID_DTYPE), ("offset", np.uint64), ("length", np.uint32)])
+
+
+class CorpusField(NamedTuple):
+    """A field expected in the JSON lines of a corpus: the ``types`` its value may have,
+    the ``feats`` that cannot be computed without it, and the ``other_names`` under
+    which it is looked up when it is missing or empty."""
+
+    types: Tuple[type, ...]
+    feats: Tuple[str, ...]
+    other_names: Tuple[str, ...] = ()
+
+
+# The fields that FeatureExtractor.extract_text_feats reads, by name (HPLT corpora), and
+# what each is for.  Every feature of a record is listed once.
+CORPUS_FIELDS: Dict[str, CorpusField] = {
+    # The index requires the text.  The publication date is helped by "u" and "ts", and by "xml" if there is one.
+    "text": CorpusField((str,), ("n_chars", "n_words", "n_segments", "pub_date")),
+    # URL of the page
+    "u": CorpusField((str,), ("url", "host", "domain", "tld", "url_depth", "is_https", "url_has_query", "url_date"), ("url",)),
+    # Quality: Web Docs Scorer (list, the document score first), educational value, {model: score}, {register: probability}, {annotation: value}
+    "doc_scores": CorpusField((list,), ("wds_score",)),
+    "bsc-edu": CorpusField((int, float), ("bsc_edu",)),
+    "finepdfs-edu": CorpusField((int, float), ("finepdfs_edu",)),
+    "jql": CorpusField((dict,), ("jql_mean",)),
+    "web-register": CorpusField((dict,), ("register_top", "register_mt")),
+    "propella-4b": CorpusField((dict,), ("propella",)),
+    # Size of the minhash cluster of near-duplicates
+    "cluster_size": CorpusField((int,), ("minhash_cluster_size",)),
+    # Language: {"lang": [code, ...], "prob": [...]} by decreasing probability, [code of each segment], declared in the HTML
+    "openlid_v3": CorpusField((dict,), ("lang_top", "lang_prob"), ("openlid_v2",)),
+    "seg_langs_openlid_v3": CorpusField((list,), ("seg_lang_ratio",), ("seg_langs",)),
+    "htmllang": CorpusField((list, str), ("html_lang",)),
+    # Crawl: timestamp, name, WARC file and offset in it, MIME type, robots.txt, filter decision, [span of each personal datum]
+    "ts": CorpusField((str,), ("crawl_ts",)),
+    "crawl_id": CorpusField((str,), ("crawl_id",)),
+    "f": CorpusField((str,), ("crawl_source", "warc_file")),
+    "o": CorpusField((int,), ("warc_offset",)),
+    "c": CorpusField((str,), ("mime_type",)),
+    "allowed": CorpusField((bool,), ("robots_allowed",)),
+    "filter": CorpusField((str,), ("filter",)),
+    "pii": CorpusField((list,), ("n_pii",)),
+}
+
 
 _SHARED: Dict[str, Any] = {}  # large read-only inputs of pool workers, inherited through fork
 
@@ -97,13 +164,17 @@ def _fork_pool(n_workers: int):
     return mp.get_context("fork").Pool(max(1, n_workers))
 
 
+def _tmp_name(path: str) -> str:
+    """A temporary name next to ``path``, of this process only (across nodes too)."""
+    return f"{path}.tmp-{socket.gethostname()}-{os.getpid()}"
+
 
 def write_atomic(path: str, data: bytes) -> None:
     """Write ``data`` to ``path`` through a temporary file and a rename, so that a
     reader never sees a partial file and concurrent writers of the same content are
     harmless."""
     os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
-    tmp = f"{path}.tmp{os.getpid()}"
+    tmp = _tmp_name(path)
     with open(tmp, "wb") as f:
         f.write(data)
     os.replace(tmp, path)
@@ -112,12 +183,18 @@ def write_atomic(path: str, data: bytes) -> None:
 # ----------------------------------------------------------------- hosts and dates
 
 
-def hostname(url: Optional[str]) -> Optional[str]:
-    """The lower-case host of ``url`` without trailing dot, or None."""
+def _split_url(url: Optional[str]) -> Optional[SplitResult]:
+    """The parts of ``url``, or None without one or for a malformed one."""
     try:
-        host = urlsplit(url).hostname if url else None
+        return urlsplit(url) if url else None
     except ValueError:
         return None
+
+
+def hostname(url: Optional[str]) -> Optional[str]:
+    """The lower-case host of ``url`` without trailing dot, or None."""
+    parts = _split_url(url)
+    host = parts.hostname if parts else None
     return host.rstrip(".") or None if host else None
 
 
@@ -146,6 +223,8 @@ def registered_domain(host: str) -> str:
         ext = _tldextract(host)
         return getattr(ext, "top_domain_under_public_suffix", None) or ext.registered_domain or host
     labels = host.split(".")
+    if labels[-1].isdigit():  # an IP address
+        return host
     if len(labels) > 2 and len(labels[-1]) == 2 and labels[-2] in _COMMON_SLDS:
         return ".".join(labels[-3:])
     return ".".join(labels[-2:])
@@ -156,7 +235,8 @@ _URL_DATE_RE = re.compile(r"(?:^|[/_-])((?:19|20)\d\d)[/-](0[1-9]|1[0-2])(?:[/-]
 
 def url_date(url: Optional[str]) -> Optional[str]:
     """A ``YYYY-MM[-DD]`` date in the path of ``url`` (``/2015/06/18/title``), or None."""
-    m = _URL_DATE_RE.search(urlsplit(url).path) if url else None
+    parts = _split_url(url)
+    m = _URL_DATE_RE.search(parts.path) if parts else None
     if m is None:
         return None
     year, month, day = m.groups()
@@ -189,43 +269,12 @@ def find_pub_date(text: str, html: Optional[str], url: Optional[str], max_date: 
         return None
 
 
-# ------------------------------------------------------------------- corpus scanning
-
-_ID_RE = re.compile(rb'"id"\s*:\s*"([^"\\]*)"')
 _HOST_RE = re.compile(rb'"u"\s*:\s*"[A-Za-z][A-Za-z0-9+.-]*://([^/"?#\\:]+)')
 
 
 def _host_in(line: bytes) -> Optional[str]:
     m = _HOST_RE.search(line)
     return m.group(1).decode("utf-8", "replace").lower().rstrip(".") if m else None
-
-
-def scan_file(
-    path: str, wanted: Container[bytes], hosts: Optional[Set[str]] = None, fields_to_skip: Iterable[str] = ()
-) -> Iterator[Tuple[str, dict]]:
-    """Yield ``(id, document)`` for the documents of a corpus file whose id (as bytes)
-    is in ``wanted``, without the ``fields_to_skip``.  A regular expression finds
-    the candidate ids of a line so that only lines of interest are parsed (a line
-    without any ``"id": "..."`` is parsed to be sure); the parsed id is verified.
-    When ``hosts`` is given, the host of every document's URL (``u``) is added to it."""
-    skip = tuple(fields_to_skip)
-    for line in utils.stream_lines(path):
-        if hosts is not None and (host := _host_in(line)):
-            hosts.add(host)
-        candidates = _ID_RE.findall(line)
-        if not candidates and line.strip():
-            candidates = [str(orjson.loads(line).get("id", "")).encode("utf-8")]
-        if any(c in wanted for c in candidates):
-            doc = orjson.loads(line)
-            for field in skip:
-                doc.pop(field, None)
-            key = str(doc.get("id", "")).encode("utf-8")
-            if key in wanted:
-                yield key.decode("utf-8"), doc
-
-
-def _file_docs(path: str) -> List[dict]:
-    return [doc for _, doc in scan_file(path, _SHARED["wanted"], fields_to_skip=_SHARED["fields_to_skip"])]
 
 
 def _file_hosts(path: str) -> Set[str]:
@@ -475,26 +524,82 @@ class WebGraph:
         return graph
 
 
+# --------------------------------------------------------- the fields of a document
+
+
+def corpus_field(doc: dict, field: str) -> Any:
+    """The value of ``field`` (a key of :data:`CORPUS_FIELDS`) in a corpus document, under
+    any of its names, the first that is not empty.  None when it is missing; a value that
+    is not of the expected type counts as missing."""
+    spec = CORPUS_FIELDS[field]
+    values = [doc[name] for name in (field, *spec.other_names) if isinstance(doc.get(name), spec.types)]
+    return next((v for v in values if v), values[0] if values else None)
+
+
+def doc_url(doc: dict) -> Optional[str]:
+    """The URL of a corpus document, or None."""
+    return corpus_field(doc, "u") or None
+
+
+def doc_langs(doc: dict) -> Tuple[List[str], List[float]]:
+    """The OpenLID languages of a corpus document (most likely first) and their
+    probabilities; two empty lists if it has none."""
+    lid = corpus_field(doc, "openlid_v3") or {}
+    return lid.get("lang") or [], lid.get("prob") or []
+
+
+def most_common_lang(docs: Iterable[dict]) -> Tuple[Optional[str], int]:
+    """The language that most of the corpus documents ``docs`` are in, by the first of
+    their :func:`doc_langs`, and the number of those; ``(None, 0)`` if none has any."""
+    counts = Counter(langs[0] for langs, _ in map(doc_langs, docs) if langs)
+    return counts.most_common(1)[0] if counts else (None, 0)
+
+
+def check_corpus_fields(docs: Sequence[dict]) -> List[str]:
+    """The :data:`CORPUS_FIELDS` that none of the corpus documents ``docs`` has, after a
+    warning telling which features are thus left empty."""
+    missing = [field for field in CORPUS_FIELDS if docs and all(corpus_field(doc, field) is None for doc in docs)]
+    if missing:
+        print(
+            f"Warning: none of the {len(docs):,} documents sampled has the following fields (or not of the expected type); "
+            "the features that need them are skipped (None in every record):",
+            *(f"   {' / '.join((field, *CORPUS_FIELDS[field].other_names))}: {', '.join(CORPUS_FIELDS[field].feats)}" for field in missing),
+            sep="\n", file=sys.stderr, flush=True,
+        )
+    return missing
+
+
+def sample_docs(index: ForwardIndex, doc_ids: np.ndarray, n: int = SAMPLE_SIZE, seed: int = 0) -> List[dict]:
+    """``n`` of the documents ``doc_ids`` (all of them if there are fewer) drawn at random,
+    the same for the same ``seed``, read back from the corpus with all their fields."""
+    chosen = np.random.default_rng(seed).choice(len(doc_ids), size=min(n, len(doc_ids)), replace=False)
+    return index.retrieve_docs_by_id(np.sort(doc_ids[chosen]), all_fields=True)
+
 
 # -------------------------------------------------------------------- the extractor
 
 
 class FeatureExtractor:
-    """Feature extraction for the clusters of a corpus in language ``lang_code`` (an
-    OpenLID code such as ``nob_Latn``).
+    """Feature extraction for the documents of a corpus in language ``lang_code`` (an
+    OpenLID code such as ``nob_Latn``; None if it is not known, which leaves out the
+    features relative to it).  The documents of a clustering run are processed by
+    ``ClusteringResults.add_feats``, which finds the language by itself.
 
+    ``pub_date`` toggles the estimation of the publication dates (``htmldate``).
+
+    The rest serves features that are not part of the records of a run.
     ``lid``: the OpenLID-v3 fastText model (``openlid-v3.bin`` of the Hugging Face
     repository ``HPLT/OpenLID-v3``), as a path, a loaded model, or None for the
     ``OPENLID_MODEL`` environment variable; ``webgraph``: a :class:`WebGraph` or the
     path of its ``.npz`` file (None: no host features).  Both are loaded on first use.
     A passage passes :meth:`verify_lang` when the probability of the corpus language
     reaches ``lid_threshold``; passages are capped to ``passage_chars`` for the
-    language check; ``pub_date`` toggles ``htmldate``.
+    language check.
     """
 
     def __init__(
         self,
-        lang_code: str,
+        lang_code: Optional[str] = None,
         lid: Any = None,
         webgraph: Any = None,
         lid_threshold: float = 0.5,
@@ -524,24 +629,6 @@ class FeatureExtractor:
             self._webgraph = WebGraph.load(self._webgraph)
         return self._webgraph
 
-    # -- corpus access
-
-    def stream_from_corpus(
-        self, doc_ids: Iterable[Any], corpus_files: Sequence[str], fields_to_skip: Iterable[str] = ("xml",), n_workers: Optional[int] = None
-    ) -> Iterator[dict]:
-        """Yield the JSON documents of ``doc_ids`` found in the corpus files (compressed
-        or plain JSONL), without the ``fields_to_skip``, scanning the files in parallel
-        (``n_workers`` processes, default all the CPUs).  Missing documents are
-        silently absent."""
-        wanted, files, skip = {str(d).encode("utf-8") for d in doc_ids}, list(corpus_files), tuple(fields_to_skip)
-        if not wanted or not files:
-            return
-        _SHARED.update(wanted=wanted, fields_to_skip=skip)
-        with _fork_pool(min(n_workers or n_cpus(), len(files))) as pool:
-            for docs in pool.imap_unordered(_file_docs, files):
-                yield from docs
-        _SHARED.clear()
-
     # -- language
 
     def _lang_probs(self, text: str, k: int) -> List[Tuple[str, float]]:
@@ -559,6 +646,8 @@ class FeatureExtractor:
     def lang_prob(self, text: str, lang_code: Optional[str] = None) -> float:
         """The OpenLID probability that ``text`` is in ``lang_code`` (default: the corpus language)."""
         lang_code = lang_code or self.lang_code
+        if lang_code is None:
+            raise ValueError("No language to look for: pass lang_code=<OpenLID code>")
         return sum(p for lang, p in self._lang_probs(text, 10) if lang == lang_code)
 
     def verify_lang(self, text: str, lang_code: Optional[str] = None) -> bool:
@@ -569,11 +658,13 @@ class FeatureExtractor:
     # -- documents
 
     def extract_text_feats(self, doc: dict, lang_code: Optional[str] = None) -> dict:
-        """Source-likelihood features of one corpus document (an HPLT-style JSON
-        object; fields missing from other corpora give None):
+        """Metadata and source-likelihood features of one corpus document (a JSON
+        object with the fields of :data:`CORPUS_FIELDS`, which also tells the features
+        that need each of them: they are None without it):
 
-        - URL: ``url``, ``host``, ``tld``, ``url_depth``, ``is_https``,
-          ``url_has_query``, ``url_date`` (a date in the URL path);
+        - URL: ``url``, ``host``, ``domain`` (the registered domain), ``tld``,
+          ``url_depth``, ``is_https``, ``url_has_query``, ``url_date`` (a date in the
+          URL path);
         - size: ``n_chars``, ``n_words``, ``n_segments`` (newline-separated);
         - quality: ``wds_score`` (Web Docs Scorer, first of ``doc_scores``),
           ``bsc_edu``, ``finepdfs_edu``, ``jql_mean``, ``register_top`` and
@@ -584,22 +675,24 @@ class FeatureExtractor:
           and probability of ``lang_code``), ``seg_lang_ratio`` (share of segments in
           ``lang_code``), ``html_lang``;
         - crawl: ``crawl_ts``, ``crawl_id``, ``crawl_source`` (``IA``/``CC``),
-          ``robots_allowed``, ``filter``, ``n_pii``;
+          ``mime_type``, ``warc_file`` and ``warc_offset`` (where the page is in the
+          crawl), ``robots_allowed``, ``filter``, ``n_pii``;
         - ``pub_date``: htmldate's estimate from the ``xml`` field when present, else
           from the text, bounded by the crawl timestamp.
         """
         lang_code = lang_code or self.lang_code
-        text, url = doc.get("text") or "", doc.get("u") or doc.get("url")
-        host, parts = hostname(url), urlsplit(url) if url else None
-        lid = doc.get("openlid_v3") or doc.get("openlid_v2") or {}
-        langs, probs = lid.get("lang") or [], lid.get("prob") or []
-        segs = doc.get("seg_langs_openlid_v3") or doc.get("seg_langs") or []
-        register, jql = doc.get("web-register") or {}, doc.get("jql") or {}
-        propella, scores = doc.get("propella-4b") or {}, doc.get("doc_scores") or []
-        html_lang, ts, warc = doc.get("htmllang"), doc.get("ts"), doc.get("f") or ""
+        text, url = corpus_field(doc, "text") or "", doc_url(doc)
+        host, parts = hostname(url), _split_url(url)
+        langs, probs = doc_langs(doc)
+        segs = corpus_field(doc, "seg_langs_openlid_v3")
+        register, jql = corpus_field(doc, "web-register") or {}, corpus_field(doc, "jql")
+        propella, scores = corpus_field(doc, "propella-4b") or {}, corpus_field(doc, "doc_scores")
+        html_lang, ts, warc = corpus_field(doc, "htmllang"), corpus_field(doc, "ts"), corpus_field(doc, "f") or ""
+        pii = corpus_field(doc, "pii")
         return {
             "url": url,
             "host": host,
+            "domain": registered_domain(host) if host else None,
             "tld": host.rsplit(".", 1)[-1] if host and "." in host else None,
             "url_depth": sum(1 for p in parts.path.split("/") if p) if parts else None,
             "is_https": parts.scheme.lower() == "https" if parts else None,
@@ -609,23 +702,26 @@ class FeatureExtractor:
             "n_words": len(text.split()),
             "n_segments": text.count("\n") + 1 if text else 0,
             "wds_score": float(scores[0]) if scores else None,
-            "bsc_edu": doc.get("bsc-edu"),
-            "finepdfs_edu": doc.get("finepdfs-edu"),
+            "bsc_edu": corpus_field(doc, "bsc-edu"),
+            "finepdfs_edu": corpus_field(doc, "finepdfs-edu"),
             "jql_mean": sum(jql.values()) / len(jql) if jql else None,
             "register_top": max(register, key=register.get) if register else None,
             "register_mt": register.get("MT"),
             "propella": {k: v for k, v in propella.items() if k != "one_sentence_description"} or None,
-            "minhash_cluster_size": doc.get("cluster_size"),
+            "minhash_cluster_size": corpus_field(doc, "cluster_size"),
             "lang_top": langs[0] if langs else None,
-            "lang_prob": float(probs[langs.index(lang_code)]) if lang_code in langs else (0.0 if langs else None),
-            "seg_lang_ratio": segs.count(lang_code) / len(segs) if segs else None,
+            "lang_prob": (float(probs[langs.index(lang_code)]) if lang_code in langs else 0.0) if langs and lang_code else None,
+            "seg_lang_ratio": segs.count(lang_code) / len(segs) if segs and lang_code else None,
             "html_lang": html_lang[0] if isinstance(html_lang, list) and html_lang else html_lang or None,
             "crawl_ts": ts,
-            "crawl_id": doc.get("crawl_id"),
+            "crawl_id": corpus_field(doc, "crawl_id"),
             "crawl_source": "IA" if "WIDE" in warc else "CC" if "CC-MAIN" in warc else None,
-            "robots_allowed": doc.get("allowed"),
-            "filter": doc.get("filter"),
-            "n_pii": len(doc["pii"]) if doc.get("pii") is not None else None,
+            "mime_type": corpus_field(doc, "c"),
+            "warc_file": warc or None,
+            "warc_offset": corpus_field(doc, "o"),
+            "robots_allowed": corpus_field(doc, "allowed"),
+            "filter": corpus_field(doc, "filter"),
+            "n_pii": len(pii) if pii is not None else None,
             "pub_date": find_pub_date(text, doc.get("xml"), url, ts) if self.pub_date else None,
         }
 
@@ -638,64 +734,8 @@ class FeatureExtractor:
             return {h: None for h in names}, []
         return {h: graph.host_feats(h) for h in names}, graph.links_among(names)
 
-    # -- clusters
 
-    def cluster_feats(self, cluster: dict, records: Sequence[dict]) -> dict:
-        """The output record of one cluster (see the module docstring) from the scan
-        ``records`` of its members found in the corpus.  The cluster is skipped when
-        no member is found or when the longest passage is not in the corpus language
-        (``passage_lang_prob``, computed by the scan); the links are the host links
-        expanded to document pairs."""
-        doc_ids = [d["id"] if isinstance(d, dict) else d for d in cluster["docs"]]
-        found = {r["doc_id"]: r for r in records}
-        result = {"cluster_id": cluster["id"], "n_docs": len(doc_ids), "n_found": len(found), "missing": [d for d in doc_ids if d not in found]}
-        if not found:
-            return {**result, "skipped": "no_docs"}
-        longest = max(found.values(), key=lambda r: r["span_chars"])
-        result.update(passage_lang=longest["passage_lang"], passage_lang_prob=longest["passage_lang_prob"], passage_chars=longest["span_chars"])
-        if longest["passage_lang_prob"] < self.lid_threshold:
-            return {**result, "skipped": "lang"}
-        host_of = {d: r["feats"]["host"] for d, r in found.items()}
-        host_feats, host_links = self.extract_graph_feats(host_of.values())
-        docs_by_host = defaultdict(list)
-        for d, h in host_of.items():
-            docs_by_host[h].append(d)
-        result["lang_ok"] = True
-        result["docs"] = {d: {**r["feats"], "span": r["span"], "span_chars": r["span_chars"], "host_feats": host_feats.get(host_of[d])} for d, r in found.items()}
-        result["links"] = [[a, b] for src, dst in host_links for a in docs_by_host[src] for b in docs_by_host[dst]]
-        return result
-
-    def extract_feats(
-        self,
-        clusters_file: str,
-        corpus_files: Sequence[str],
-        out_dir: str,
-        phase: str = "all",
-        job: int = 0,
-        n_jobs: int = 1,
-        n_workers: Optional[int] = None,
-        fields_to_skip: Iterable[str] = ("xml",),
-    ) -> None:
-        """Write the features of the clusters of ``clusters_file`` (JSONL) into
-        ``out_dir/feats/`` after one pass over the corpus files (see the module
-        docstring).  ``phase``: ``"scan"``, ``"assemble"`` or ``"all"``; this call is
-        job ``job`` of ``n_jobs`` identical ones sharing ``out_dir`` (every job runs
-        ``"scan"`` first, ``"assemble"`` once they are all done); ``n_workers``
-        processes scan files in parallel within a job.  Units whose output exists are
-        skipped, so a stopped run is resumed by calling again."""
-        if phase not in ("scan", "assemble", "all"):
-            raise ValueError(f"phase must be 'scan', 'assemble' or 'all', not {phase!r}")
-        files = {unit_name(path): path for path in corpus_files}
-        if len(files) != len(corpus_files):
-            raise ValueError("Two corpus files share a name")
-        clusters = read_clusters(clusters_file)
-        if phase in ("scan", "all"):
-            scan(self, clusters, files, out_dir, job, n_jobs, n_workers, fields_to_skip)
-        if phase in ("assemble", "all"):
-            assemble(self, clusters, files, out_dir, job, n_jobs)
-
-
-# ---------------------------------------------------------------- the two phases
+# ------------------------------------------------------------- the records of a run
 
 
 def unit_name(corpus_file: str) -> str:
@@ -704,119 +744,240 @@ def unit_name(corpus_file: str) -> str:
     return next((name[: -len(s)] for s in CORPUS_SUFFIXES if name.endswith(s)), name)
 
 
-def read_clusters(clusters_file: str) -> List[dict]:
-    return [orjson.loads(line) for line in utils.stream_lines(clusters_file) if line.strip()]
+def clustered_docs(run_dir: str, n_docs: int) -> np.ndarray:
+    """The internal ids, increasing, of the documents that are in at least one cluster
+    of a run over ``n_docs`` documents: those of its edges."""
+    clustered = np.zeros(n_docs, dtype=bool)
+    for _, edges in iter_edges(run_dir):
+        clustered[edges["doc1"]] = True
+        clustered[edges["doc2"]] = True
+    return np.flatnonzero(clustered)
 
 
-def memberships_of(clusters: Sequence[dict]) -> Dict[bytes, List[Tuple[int, int, int]]]:
-    """doc id (bytes) -> ``[(cluster number, start, end), ...]`` (``-1, -1`` without a span)."""
-    memberships: Dict[bytes, list] = defaultdict(list)
-    for nr, cluster in enumerate(clusters):
-        for d in cluster["docs"]:
-            d = d if isinstance(d, dict) else {"id": d}
-            start, end = d.get("start"), d.get("end")
-            span = (int(start), int(end)) if start is not None and end is not None else (-1, -1)
-            memberships[str(d["id"]).encode("utf-8")].append((nr, *span))
-    return dict(memberships)
+def _edge_ranges(run_dir: str) -> List[List[int]]:
+    """``[range, number of edges]`` of every completed range of a run: what its
+    features were made from."""
+    return [[r, n] for r, _, _, n in _chunks(run_dir)]
 
 
-def scan(
-    extractor: FeatureExtractor,
-    clusters: Sequence[dict],
-    files: Dict[str, str],
-    out_dir: str,
+def _records_file(feats_dir: str, part: int) -> str:
+    return os.path.join(feats_dir, f"part-{part:05d}.jsonl.zst")
+
+
+def _lookup_file(feats_dir: str, part: int) -> str:
+    return os.path.join(feats_dir, f"part-{part:05d}.npy")
+
+
+def _write_or_check_params(feats_dir: str, params: dict) -> None:
+    """Record the ``params`` of an extraction in ``feats_dir``, or check that they are
+    those of the one it holds."""
+    path = os.path.join(feats_dir, FEATS_PARAMS_FILE)
+    if not os.path.isfile(path):
+        write_atomic(path, json.dumps(params).encode("utf-8"))
+        return
+    with open(path, "r", encoding="utf-8") as f:
+        existing = json.load(f)
+    differing = [k for k in params if existing.get(k) != params[k]]
+    if differing:
+        raise ValueError(
+            f"{feats_dir} holds features made with other settings or edges ({', '.join(differing)}); "
+            "pass delete_existing=True to replace them (feats.sh: fresh)"
+        )
+
+
+def write_doc_feats(
+    run_dir: str,
+    index: ForwardIndex,
+    range_size: int,
+    lang_code: Optional[str] = None,
+    pub_date: bool = True,
+    n_workers: Optional[int] = None,
     job: int = 0,
     n_jobs: int = 1,
-    n_workers: Optional[int] = None,
-    fields_to_skip: Iterable[str] = ("xml",),
+    delete_existing: bool = False,
+    docs_per_part: int = DOCS_PER_PART,
 ) -> None:
-    """Scan the corpus files number ``job, job + n_jobs, ...`` (``n_workers`` at a
-    time), skipping those whose ``hosts/<file>.txt`` exists."""
-    _SHARED.update(extractor=extractor, memberships=memberships_of(clusters), out_dir=out_dir, fields_to_skip=tuple(fields_to_skip))
-    mine = [(name, files[name]) for name in list(files)[job::n_jobs] if not os.path.isfile(_hosts_file(out_dir, name))]
-    print(f"Job {job} of {n_jobs}: scanning {len(mine)} corpus files", flush=True)
-    extractor.lid  # load the model once, before forking
-    if mine:
-        with _fork_pool(min(n_workers or n_cpus(), len(mine))) as pool:
-            pool.starmap(_scan_file, mine, chunksize=1)
-    _SHARED.clear()
+    """Write the records of the documents that are in at least one cluster of the run
+    ``run_dir``, made from ``index`` in ranges of ``range_size`` documents, into its
+    ``doc_feats`` subdirectory (see the module docstring).  This is the work of
+    ``ClusteringResults.add_feats``, which documents the options."""
+    if not 0 <= job < n_jobs:
+        raise ValueError(f"job must lie in [0, {n_jobs})")
+    if docs_per_part < 1:
+        raise ValueError("docs_per_part must be at least 1")
+    if delete_existing and n_jobs > 1:
+        raise ValueError("delete_existing is for a single job: several would delete each other's features")
+    _check_packages(pub_date)
+    n_ranges = -(-index.num_documents // range_size)
+    n_missing = n_ranges - len(completed_ranges(run_dir))
+    if n_missing:
+        raise ValueError(f"The clustering of {run_dir} is not complete ({n_missing} of {n_ranges} ranges missing): finish it first")
+    doc_ids = clustered_docs(run_dir, index.num_documents)
+    locations = index.doc_locations(doc_ids)
+    if np.any(locations["file"] == NO_FILE):
+        raise ValueError(f"{index.index_dir} did not record where its documents are in the corpus files: rebuild it")
+    sample = sample_docs(index, doc_ids)  # the same one for every job
+    check_corpus_fields(sample)
+    if lang_code is None:
+        lang_code = _corpus_lang(sample)
+    doc_ids = doc_ids[np.lexsort((locations["offset"], locations["file"]))]
+    n_parts = -(-len(doc_ids) // docs_per_part)
+
+    feats_dir = os.path.join(run_dir, DOC_FEATS_DIR)
+    if delete_existing and os.path.isdir(feats_dir):
+        shutil.rmtree(feats_dir)
+    _write_or_check_params(
+        feats_dir,
+        {
+            "format": FEATS_FORMAT, "lang_code": lang_code, "pub_date": pub_date, "docs_per_part": docs_per_part,
+            "n_docs": len(doc_ids), "n_parts": n_parts, "ranges": _edge_ranges(run_dir),
+        },
+    )
+    todo = [p for p in range(job, n_parts, n_jobs) if not os.path.isfile(_lookup_file(feats_dir, p))]
+    n_workers = n_workers or n_cpus()
+    print(
+        f"Job {job}/{n_jobs}: {len(todo)} of {n_parts} parts of {docs_per_part:,} documents to process with {n_workers} workers "
+        f"({len(doc_ids):,} documents in at least one cluster)", flush=True,
+    )
+    if todo:
+        tasks = [
+            (index.index_dir, feats_dir, p, doc_ids[p * docs_per_part : (p + 1) * docs_per_part], lang_code, pub_date) for p in todo
+        ]
+        index_builder._run_pool(min(n_workers, len(tasks)), _extract_part, tasks, "parts")
+    print(f"Job {job}/{n_jobs} done.", flush=True)
 
 
-def _docs_file(out_dir: str, name: str) -> str:
-    return os.path.join(out_dir, "docs", f"{name}.jsonl")
+def _check_packages(pub_date: bool) -> None:
+    """Fail, or warn, before an extraction rather than write it without the features of a
+    missing package."""
+    if pub_date:
+        try:
+            import htmldate  # noqa: F401
+        except ImportError as e:
+            raise ImportError("htmldate, which estimates the publication dates, is not installed: install it or pass pub_date=False") from e
+    registered_domain("example.org")  # looks tldextract up
+    if not _tldextract:
+        print("Warning: tldextract is not installed, the registered domains are approximate", file=sys.stderr, flush=True)
 
 
-def _hosts_file(out_dir: str, name: str) -> str:
-    return os.path.join(out_dir, "hosts", f"{name}.txt")
+def _corpus_lang(sample: Sequence[dict]) -> Optional[str]:
+    """:func:`most_common_lang` of a sample of the corpus, reported; None, after a
+    warning, if its documents have no language."""
+    lang, n = most_common_lang(sample)
+    if lang is not None:
+        print(f"Language of the corpus: {lang} ({n:,} of the {len(sample):,} documents sampled)", flush=True)
+    elif sample:
+        print(
+            "Warning: the language of the corpus is not known, no document sampled has one: lang_prob and seg_lang_ratio "
+            "are skipped (None in every record); pass lang_code=<OpenLID code> to set it", file=sys.stderr, flush=True,
+        )
+    return lang
 
 
-def _scan_file(name: str, path: str) -> None:
-    """One record per (member document, cluster) of a corpus file -- its text features,
-    span and the language of its passage -- to ``docs/<file>.jsonl``; the hosts of all
-    its documents to ``hosts/<file>.txt`` (written last: the done marker)."""
-    extractor, memberships, out_dir = _SHARED["extractor"], _SHARED["memberships"], _SHARED["out_dir"]
-    t0, hosts, n_docs = time.time(), set(), 0
-    os.makedirs(os.path.join(out_dir, "docs"), exist_ok=True)
-    tmp = f"{_docs_file(out_dir, name)}.tmp"
-    with open(tmp, "wb") as out:
-        for doc_id, doc in scan_file(path, memberships, hosts, _SHARED["fields_to_skip"]):
-            text, feats, n_docs = doc.get("text") or "", extractor.extract_text_feats(doc), n_docs + 1
-            for cluster, start, end in memberships[doc_id.encode("utf-8")]:
-                passage = text[start:end] if start >= 0 else text
-                lang, prob = extractor.predict_lang(passage)
-                record = {
-                    "cluster": cluster,
-                    "doc_id": doc_id,
-                    "span": [start, end] if start >= 0 else None,
-                    "span_chars": len(passage),
-                    "passage_lang": lang,
-                    "passage_lang_prob": prob if lang == extractor.lang_code else extractor.lang_prob(passage),
-                    "feats": feats,
-                }
-                out.write(orjson.dumps(record) + b"\n")
-    os.replace(tmp, _docs_file(out_dir, name))
-    write_atomic(_hosts_file(out_dir, name), "\n".join(sorted(hosts)).encode("utf-8"))
-    print(f"Scanned {name}: {n_docs:,} member documents, {len(hosts):,} hosts ({time.time() - t0:.0f} s)", flush=True)
+def _extract_part(task) -> None:
+    """Pool job: the records of the documents ``doc_ids`` (in the order of the corpus),
+    then the array locating them, which marks the part as done."""
+    index_dir, feats_dir, part, doc_ids, lang_code, pub_date = task
+    extractor = FeatureExtractor(lang_code, pub_date=pub_date)
+    lines: List[bytes] = []
+    with ForwardIndex(index_dir) as index:
+        corpus_names = [unit_name(path) for path in index.corpus_files]
+        for start in range(0, len(doc_ids), indexes.TEXT_CHUNK):
+            ids = doc_ids[start : start + indexes.TEXT_CHUNK]
+            files = index.doc_locations(ids)["file"].tolist()
+            for name, file, doc in zip(index.doc_names(ids), files, index.retrieve_docs_by_id(ids, all_fields=True)):
+                doc.pop("xml", None)  # the publication dates are estimated from the plain text
+                lines.append(orjson.dumps({"id": name, "corpus_file": corpus_names[file], **extractor.extract_text_feats(doc)}))
+    lookup = np.empty(len(lines), dtype=LOOKUP_DTYPE)
+    lookup["doc"], lookup["length"] = doc_ids, [len(line) for line in lines]
+    lookup["offset"] = np.cumsum([0] + [len(line) + 1 for line in lines[:-1]])
+    path = _records_file(feats_dir, part)
+    tmp = _tmp_name(path)
+    seekable.write_seekable(tmp, seekable.iter_blocks(b"".join(line + b"\n" for line in lines)), kind="zst")
+    os.replace(tmp, path)
+    buffer = io.BytesIO()
+    np.save(buffer, lookup)
+    write_atomic(_lookup_file(feats_dir, part), buffer.getvalue())
 
 
-def assemble(extractor: FeatureExtractor, clusters: Sequence[dict], files: Dict[str, str], out_dir: str, job: int = 0, n_jobs: int = 1) -> None:
-    """Write ``feats/<job>-of-<n_jobs>.jsonl``: the records of the clusters number
-    ``job, job + n_jobs, ...`` from the scan records of every corpus file (each job
-    reads them all).  Refuses to start before every corpus file is scanned."""
-    out_path = os.path.join(out_dir, "feats", f"{job:04d}-of-{n_jobs:04d}.jsonl")
-    if os.path.isfile(out_path):
-        print(f"{out_path} exists, nothing to do", flush=True)
-        return
-    pending = [name for name in files if not os.path.isfile(_hosts_file(out_dir, name))]
-    if pending:
-        raise RuntimeError(f"{len(pending)} corpus files are not scanned yet (e.g. {pending[0]}): run phase='scan' to completion first")
-    if extractor.webgraph is None:
-        print("Warning: no web graph, the host features and links will be empty", file=sys.stderr, flush=True)
-    t0 = time.time()
-    records: Dict[int, List[dict]] = defaultdict(list)
-    for name in files:
-        for line in utils.stream_lines(_docs_file(out_dir, name)):
-            record = orjson.loads(line)
-            if record["cluster"] % n_jobs == job:
-                records[record["cluster"]].append(record)
-    results = [extractor.cluster_feats(clusters[nr], records.get(nr, [])) for nr in range(job, len(clusters), n_jobs)]
-    write_atomic(out_path, b"".join(orjson.dumps(r) + b"\n" for r in results))
-    n_skipped = sum("skipped" in r for r in results)
-    print(f"Job {job} of {n_jobs}: {len(results):,} clusters assembled, {n_skipped:,} skipped ({time.time() - t0:.0f} s)", flush=True)
+class DocFeatures:
+    """The records written by :func:`write_doc_feats` for the run
+    ``run_dir``: one dictionary per document in at least one cluster, with its name
+    (``id``), its corpus file (``corpus_file``) and the fields of
+    :meth:`FeatureExtractor.extract_text_feats`.  ``params`` are the settings of the
+    extraction, ``doc_ids`` the internal ids of the documents, increasing.
 
+    Iterating yields every record, in the order of the corpus, read from disk as it
+    goes; only the locations of the records are held in memory (about 25 bytes per
+    document).  ``FileNotFoundError`` if the run has no features, ``ValueError`` if
+    they are incomplete or were made from other edges than those of the run."""
 
-def read_features(out_dir: str) -> Iterator[dict]:
-    """The cluster records of a run (all ``feats/*.jsonl`` files)."""
-    feats_dir = os.path.join(out_dir, "feats")
-    for path in utils.get_filtered_files(feats_dir, file_suffixes=(".jsonl",)) if os.path.isdir(feats_dir) else []:
-        yield from (orjson.loads(l) for l in utils.stream_lines(path) if l.strip())
+    def __init__(self, run_dir: str):
+        self._dir = os.path.join(run_dir, DOC_FEATS_DIR)
+        path = os.path.join(self._dir, FEATS_PARAMS_FILE)
+        if not os.path.isfile(path):
+            raise FileNotFoundError(f"{run_dir} has no document features: extract them first (ClusteringResults.add_feats, olivia/feats.sh)")
+        with open(path, "r", encoding="utf-8") as f:
+            self.params = json.load(f)
+        if self.params["format"] != FEATS_FORMAT or self.params["ranges"] != _edge_ranges(run_dir):
+            raise ValueError(
+                f"The features of {self._dir} are out of date (older format, or other edges): "
+                "extract them again with delete_existing=True (feats.sh: fresh)"
+            )
+        self._n_parts = self.params["n_parts"]
+        missing = [p for p in range(self._n_parts) if not os.path.isfile(_lookup_file(self._dir, p))]
+        if missing:
+            raise ValueError(
+                f"{len(missing)} of the {self._n_parts} parts of {self._dir} are missing (e.g. {missing[0]}): "
+                "run the extraction again to complete it"
+            )
+        lookups = [np.load(_lookup_file(self._dir, p)) for p in range(self._n_parts)]
+        lookup = np.concatenate(lookups) if lookups else np.empty(0, dtype=LOOKUP_DTYPE)
+        self._stream_ids = lookup["doc"].astype(np.int64)  # in the order of iteration
+        order = np.argsort(self._stream_ids)
+        self.doc_ids = self._stream_ids[order]
+        self._locations = np.empty(len(lookup), dtype=LOCATION_DTYPE)  # by doc id; the file is the part
+        self._locations["file"] = np.repeat(np.arange(self._n_parts), np.array([len(part) for part in lookups], dtype=np.int64))[order]
+        self._locations["offset"], self._locations["length"] = lookup["offset"][order], lookup["length"][order]
 
+    def __len__(self) -> int:
+        return len(self.doc_ids)
 
-def collect_hosts(out_dir: str) -> Set[str]:
-    """The hosts of the scanned corpus files of a run (``hosts/*.txt``), e.g. for :meth:`WebGraph.build`."""
-    hosts_dir = os.path.join(out_dir, "hosts")
-    hosts: Set[str] = set()
-    for path in utils.get_filtered_files(hosts_dir, file_suffixes=(".txt",)) if os.path.isdir(hosts_dir) else []:
-        with open(path, encoding="utf-8") as f:
-            hosts.update(line.strip() for line in f if line.strip())
-    return hosts
+    def __contains__(self, doc_id: object) -> bool:
+        return bool(_find(self.doc_ids, np.array([doc_id]))[1][0])
+
+    def __iter__(self) -> Iterator[dict]:
+        for part in range(self._n_parts):
+            for line in utils.stream_lines(_records_file(self._dir, part)):
+                yield orjson.loads(line)
+
+    def get(self, doc_ids: Sequence[int]) -> List[dict]:
+        """The records of several documents (internal ids), in the order given, in one
+        read grouped by part.  ``KeyError`` for a document that is in no cluster."""
+        ids = np.asarray(doc_ids, dtype=np.int64)
+        positions, found = _find(self.doc_ids, ids)
+        if not found.all():
+            raise KeyError(f"document {int(ids[~found][0])} is in no cluster: it has no features")
+        locations = self._locations[positions]
+        records: List[dict] = [{}] * len(ids)
+        for part in np.unique(locations["file"]).tolist():
+            ks = np.flatnonzero(locations["file"] == part)
+            spans = list(zip(locations["offset"][ks].tolist(), locations["length"][ks].tolist()))
+            for k, line in zip(ks.tolist(), utils.read_lines_at(_records_file(self._dir, part), spans)):
+                records[k] = orjson.loads(line)
+        return records
+
+    def to_frame(self, fields: Optional[Sequence[str]] = None):
+        """The records as a pandas DataFrame with one row per document, indexed by
+        internal id (increasing, as in the arrays of ``ClusteringResults``, e.g.
+        ``results.clusters_per_doc()[frame.index]``).  ``fields`` selects the columns:
+        all of them take several GB of memory for millions of documents."""
+        import pandas as pd
+
+        columns: Optional[Dict[str, list]] = None if fields is None else {field: [] for field in fields}
+        for record in self:
+            if columns is None:
+                columns = {field: [] for field in record}
+            for field, values in columns.items():
+                values.append(record[field])
+        return pd.DataFrame(columns or {}, index=pd.Index(self._stream_ids, name="doc_id")).sort_index()

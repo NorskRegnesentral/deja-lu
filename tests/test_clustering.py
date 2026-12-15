@@ -32,7 +32,7 @@ from deja_lu.index_builder import build_index
 from deja_lu.indexes import ForwardIndex
 
 K = 3  # heads: the five passage copies see only the three smallest ids
-SHORT = 120.0  # chain threshold below 2 fingerprints: every shared region of the corpus is a chain
+SHORT = 120.0  # chain threshold below 3 fingerprints: every shared region of the corpus is a chain
 # Small ranges and batches, so that the corpus of ten documents spans several of
 # each; a small window, so that the ~10 fingerprints of the passage yield several
 # seeds (a passage needs at least min_votes seeds to be found).
@@ -280,7 +280,7 @@ def test_rarity_weighted_votes_let_a_single_rare_seed_suffice(index):
 
 def test_params_validation_and_round_trip():
     assert ClusteringParams.from_dict(PARAMS.to_dict()) == PARAMS
-    assert PARAMS.to_dict()["edit_rate"] == PARAMS.edit_rate == 0.2
+    assert PARAMS.to_dict()["edit_rate"] == PARAMS.edit_rate == 0.05
     with pytest.raises(ValueError):
         ClusteringParams(seeds="random")
     with pytest.raises(ValueError):
@@ -333,8 +333,9 @@ def test_run_clustering_single_job_and_restart(index_dir, index, tmp_path):
         run_clustering(index_dir, out, other, n_workers=1)
     with pytest.raises(ValueError, match="another index"):
         run_clustering(str(tmp_path / "elsewhere"), out, PARAMS, n_workers=1)
+    os.makedirs(os.path.join(out, clustering.DOC_FEATS_DIR, "leftover"))  # the features of the edges go with them
     run_clustering(index_dir, out, other, n_workers=1, delete_existing=True)
-    assert clustering.read_params(out) == other
+    assert clustering.read_params(out) == other and not os.path.exists(os.path.join(out, clustering.DOC_FEATS_DIR))
     check_edges(index, read_edges(out))
     # The params.json of an older run is refused with a clear message: one without
     # the edge format (36-byte records with loose ends), or with parameters only.

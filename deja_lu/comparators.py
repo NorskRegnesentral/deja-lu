@@ -53,11 +53,11 @@ from .indexes import ForwardIndex
 _AVG_CHARS_PER_WORD: float = 5.5
 
 # Default clustering thresholds of FingerprintChainComparator, in characters: a
-# gap of about 20 words between consecutive matches (measured in the document
+# gap of about 35 words between consecutive matches (measured in the document
 # without an insertion, see cluster_rectangle) is bridged, and a local insertion
 # or deletion of about 12 words, in either document, keeps the alignment.
-DEFAULT_POSITION_THRESHOLD = 120
-DEFAULT_OFFSET_THRESHOLD = 65
+DEFAULT_POSITION_THRESHOLD = 200
+DEFAULT_OFFSET_THRESHOLD = 70
 
 # A document ready for comparison: its fingerprint ids and their positions, both
 # ordered by fingerprint id.
@@ -85,9 +85,9 @@ CHAIN_DTYPE = np.dtype(
 # _BaseComparator._to_probability): the fraction of the words of a reused passage
 # that may have been edited for the passage to still count as reuse.  Every edited
 # word, however small the edit (a hyphen, a quote), changes k k-grams, so passages
-# that look lightly edited at the character level lose fingerprints fast: 0.2 keeps
-# the threshold well above coincidental matches while tolerating such edits.
-DEFAULT_EDIT_RATE = 0.2
+# that look lightly edited at the character level lose fingerprints fast: raise the
+# rate to detect passages with more than a few such edits.
+DEFAULT_EDIT_RATE = 0.05
 
 # ---------------------------------------------------------------------------
 # Comparators
@@ -112,7 +112,7 @@ class _BaseComparator(ABC):
     edit_rate : float
         Tolerated word-edit rate :math:`\epsilon` of the probability model: the
         fraction of the words of a passage that may have been edited for it to
-        still count as reuse (default: :data:`DEFAULT_EDIT_RATE`, 0.2; see
+        still count as reuse (default: :data:`DEFAULT_EDIT_RATE`, 0.05; see
         :meth:`_to_probability`).
     avg_chars_per_word : float or None
         Average number of characters per word :math:`\bar{c}` of the probability
@@ -271,15 +271,16 @@ class _BaseComparator(ABC):
         .. math::
             N_0 = (1 - \epsilon)^k \left(\frac{L_0}{\bar{c}} - k + 1\right) \frac{2}{w + 1}
 
-        (:math:`N_0 \approx 13` for :math:`L_0 = 1000`, :math:`\bar{c} = 5.5`,
+        (:math:`N_0 \approx 31` for :math:`L_0 = 1000`, :math:`\bar{c} = 5.5`,
         :math:`k = 5`, :math:`w = 8`,
-        :math:`\epsilon = 0.2`, and :math:`\approx 31` with :math:`\epsilon = 0.05`;
+        :math:`\epsilon = 0.05`, and :math:`\approx 13` with :math:`\epsilon = 0.2`;
         see :meth:`_expected_fingerprints`).  The edit rate
         :math:`\epsilon` (``edit_rate``) is a tolerance, not a measurement: it sets
         how much editing a passage of :math:`L_0` characters may have undergone and
         still reach :math:`P = 0.5`.  It is a rate of edited *words*: an edit as small
         as a hyphen or a changed quote still alters one token, hence :math:`k`
-        k-grams, which is why the default is as high as 0.2.
+        k-grams.  The default of 0.05 thus only tolerates a handful of edits in
+        a passage of 1000 characters.
 
         The count varies much less than a Poisson variable with the same mean, because
         winnowing selects fingerprints regularly: every window contains at least one and
@@ -293,7 +294,7 @@ class _BaseComparator(ABC):
                 \frac{n + 0.5 - N_0}{\sqrt{\text{dispersion} \cdot N_0}}\right)
 
         so that :math:`P \approx 0.5` at :math:`n = N_0` and the transition spans about
-        :math:`\pm 2\sqrt{\text{dispersion} \cdot N_0}` (:math:`\pm 5` fingerprints
+        :math:`\pm 2\sqrt{\text{dispersion} \cdot N_0}` (:math:`\pm 8` fingerprints
         in the example above).
 
         **Calibration.**  Passages edited more heavily than :math:`\epsilon` lose
@@ -362,12 +363,12 @@ class FingerprintChainComparator(_BaseComparator):
         Maximum gap between neighbouring matches, in characters, measured in the
         document where it is smaller (the one without an insertion): the longest
         stretch without a shared fingerprint that a passage survives (default:
-        120, about 20 words -- the gap a single edited word can open with
+        200, about 35 words -- the gap a single edited word can open with
         ``k = 5``, ``w = 8``: ``k + 2w - 1`` k-grams).
     offset_threshold : int
         Maximum difference in position offset between neighbours, in characters:
         the longest insertion or deletion between two consecutive matches, in
-        either document, that keeps them aligned (default: 65, about 12 words).
+        either document, that keeps them aligned (default: 70, about 12 words).
     min_cluster_size : int
         Minimum number of matched position pairs for a cluster to be kept;
         repeated fingerprints can contribute multiple pairs.  Smaller clusters

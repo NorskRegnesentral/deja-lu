@@ -11,17 +11,17 @@
 
     deja_lu.run_clustering("my_index", "my_edges")    # text-reuse edges of the corpus
     with deja_lu.ClusteringResults.read_from_dir("my_edges") as results:
-        print(results.describe())
+        n_clusters = results.clusters_per_doc()         # by doc id: statistics of the run, as arrays
         edges = results.get_edges("some-document")      # its edges, as doc1 or doc2 (dicts)
         clusters = results.get_clusters("some-document")  # the passages it shares (Cluster objects)
         members = clusters[0].get_members(include_texts=True)  # Member objects, representative first
         for cluster in results.iter_clusters(): ...       # every cluster, streamed from disk
-        cluster = results.get_cluster(clusters[0].id)     # by id, e.g. a feature record's cluster_id
-        results.write_clusters("clusters.jsonl")          # input of the feature extractor
+        cluster = results.get_cluster(clusters[0].id)     # by id
+        results.write_clusters("clusters.jsonl", include_url=True)  # one JSON line per cluster
 
-    extractor = deja_lu.FeatureExtractor("nob_Latn", lid="openlid-v3.bin", webgraph="webgraph.npz")
-    extractor.extract_feats("clusters.jsonl", ["corpus.jsonl.zst"], "my_feats")   # source features
-    feats = list(deja_lu.read_features("my_feats"))
+        results.add_feats()                               # once: metadata and features of the clustered documents
+        feats, = results.get_doc_feats(["some-document"])  # {"url": ..., "crawl_ts": ..., ...}
+        frame = results.doc_feats.to_frame(["url", "crawl_ts"])  # every clustered document, as a DataFrame
 """
 
 from importlib import import_module
@@ -45,7 +45,7 @@ _LAZY_ATTRS = {
     "Member": ".clusters",
     "FeatureExtractor": ".feature_extractor",
     "WebGraph": ".feature_extractor",
-    "read_features": ".feature_extractor",
+    "DocFeatures": ".feature_extractor",
 }
 _SUBMODULES = ("clustering", "clusters", "comparators", "feature_extractor", "index_builder", "indexes", "seekable", "utils", "winnower")
 
