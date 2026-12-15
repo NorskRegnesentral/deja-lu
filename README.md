@@ -4,7 +4,7 @@
 
 # Déjà lu
 
-**Déjà lu** (French for "already read") is a Python package for finding the text passages that are reused across the documents of a large, web-crawled corpus. It compares the documents of a corpus with each other and groups those that share a passage into *clusters*, so that you can see which passages are copied, how often, and on which web pages.
+**Déjà lu** (French for "*already read*", and a twist on "*déjà vu*") is a Python package for finding the text passages that are reused across the documents of a large, web-crawled corpus. It compares the documents of a corpus with each other and groups those that share a passage into *clusters*, so that you can see which passages are copied, how often, and on which web pages.
 
 The package relies on document fingerprinting, which makes it robust to small differences between the copies (formatting, light edits, added boilerplate). Its indexes are stored on disk, so a corpus does not need to fit in memory. Déjà lu builds on [FindMyText](https://github.com/NorskRegnesentral/FindMyText): where FindMyText checks whether a given text appears in a corpus, Déjà lu looks for everything the documents of a corpus have in common.
 
@@ -99,13 +99,4 @@ with deja_lu.ClusteringResults.read_from_dir("my_clusters") as results:
     table = results.doc_feats.to_frame(["id", "url", "crawl_ts"])  # pandas DataFrame, one row per document
 ```
 
-Current features are computed based on the fields made available in the files of the [HPLT](https://hplt-project.org/) corpora, listed in `deja_lu.feature_extractor.CORPUS_FIELDS`. 
-
-**Comparing two documents.** You can also compare two indexed documents directly:
-
-```python
-comparator = deja_lu.FingerprintChainComparator("my_index")
-comparator.compare("some-document", "another-document", min_fragment_length=500)
-```
-
-This returns the probability that they share a passage of at least `min_fragment_length` characters.
+Those features can then be employed to determine the most likely "original source" of the passage in a particular cluster. 
